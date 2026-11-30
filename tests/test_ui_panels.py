@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QFileDialog
 
 from png_to_gerber.gui.main_window import MainWindow
 from png_to_gerber.gui.canvas import _checker_brush
-from png_to_gerber.model import LayerType
+from png_to_gerber.model import LayerType, Side
 
 from conftest import COPPER_COLOR, SILK_COLOR
 
@@ -286,12 +286,52 @@ def test_base_panel_reflects_a_reopened_project(qtbot, window, tmp_path):
     assert "fixture.png" in fresh.base_panel.info_label.text()
 
 
+def test_base_image_side_mirrors_the_canvas_and_undoes(window):
+    window.layer_pane.select_base()
+    image = window.project.images[0]
+    window.base_panel.side_combo.setCurrentIndex(1)
+    assert image.side == Side.BACK
+    assert window.base_panel.side_combo.currentData() == Side.BACK
+    assert window.canvas.mirrored
+    item = window.canvas.base_items[image.id]
+    assert item.transform().m11() == -1
+    assert item.pos().x() == item.pixmap().width()
+
+    window.undo()
+    image = window.project.images[0]
+    assert image.side == Side.FRONT
+    assert window.base_panel.side_combo.currentIndex() == 0
+    assert not window.canvas.mirrored
+    item = window.canvas.base_items[image.id]
+    assert item.transform().m11() == 1
+    assert item.pos().x() == 0
+
+
+def test_reopened_project_keeps_a_back_base_image_mirrored(qtbot, window, tmp_path):
+    window.layer_pane.select_base()
+    window.base_panel.side_combo.setCurrentIndex(1)
+    prj = window.save_project(tmp_path / "w.prj")
+    fresh = MainWindow()
+    qtbot.addWidget(fresh)
+    fresh.open_project(prj)
+    image = fresh.project.images[0]
+    assert image.side == Side.BACK
+    assert fresh.base_panel.side_combo.currentData() == Side.BACK
+    item = fresh.canvas.base_items[image.id]
+    assert item.transform().m11() == -1
+    assert item.pos().x() == item.pixmap().width()
+
+
 # ---- checker-grid slider ----------------------------------------------------------------------
 
 
 def checker_pixels(opacity):
     image = _checker_brush(opacity).texture().toImage()
-    return image.pixelColor(2, 2).name(), image.pixelColor(10, 2).name()
+    return image.pixelColor(0, 0).name(), image.pixelColor(1, 0).name()
+
+
+def _luma(color) -> float:
+    return 0.2126 * color.red() + 0.7152 * color.green() + 0.0722 * color.blue()
 
 
 def test_checker_slider_lives_in_the_toolbar(window):
@@ -336,11 +376,23 @@ def test_checker_opacity_is_clamped():
     assert checker_pixels(-5) == checker_pixels(0)
 
 
-def test_checker_brush_is_applied_to_the_view(window):
-    before = window.canvas.backgroundBrush().texture().toImage()
+def test_checker_is_a_dark_one_pixel_grid():
+    image = _checker_brush(100).texture().toImage()
+    assert (image.width(), image.height()) == (2, 2)
+    light = image.pixelColor(0, 0)
+    dark = image.pixelColor(1, 0)
+    assert _luma(light) < 140
+    assert _luma(dark) < 40
+    assert _luma(light) - _luma(dark) > 40
+
+
+def test_checker_brush_follows_the_slider_in_scene_space(window):
+    before = window.canvas.checker_brush.texture().toImage()
     window.checker_slider.setValue(0)
-    after = window.canvas.backgroundBrush().texture().toImage()
+    after = window.canvas.checker_brush.texture().toImage()
     assert before != after
+    assert window.canvas.checker_brush.texture().width() == 2
+    assert window.canvas.backgroundBrush().texture().isNull()
 
 
 def test_checker_opacity_is_saved_and_restored(qtbot, window, tmp_path):

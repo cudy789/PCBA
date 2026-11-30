@@ -138,6 +138,15 @@ def test_eyedropper_picks_pixel_color(window):
     assert not window.canvas.eyedropper_active
 
 
+def test_eyedropper_on_a_back_base_image_samples_the_mirrored_pixel(window):
+    window.layer_pane.select_base()
+    window.base_panel.side_combo.setCurrentIndex(1)
+    layer = window.add_layer(LayerType.COPPER)
+    window.inspector.eyedropper_button.setChecked(True)
+    window.canvas.pixel_picked.emit(40, 40)
+    assert layer.color == MASK_COLOR
+
+
 def test_side_combo_updates_layer(window):
     layer = window.add_layer(LayerType.COPPER)
     window.inspector.side_combo.setCurrentIndex(1)

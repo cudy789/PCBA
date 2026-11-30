@@ -9,7 +9,6 @@ from pathlib import Path
 
 import numpy as np
 from PIL import UnidentifiedImageError
-from shapely.ops import unary_union
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QAction, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
@@ -31,19 +30,25 @@ from PySide6.QtWidgets import (
 from .. import project_io
 from ..background import crop_to_opaque, remove_background
 from ..flatten import auto_cutoffs, even_cutoffs, histogram, palette_for
-from ..gerber import BoardTransform, ExportError, export_project
-from ..geometry import CutError, cut_outline, mask_to_geometry
+from ..gerber import (
+    BoardTransform,
+    ExportError,
+    align_export_to_outline,
+    export_project,
+)
+from ..geometry import CutError, combine_cut_outlines, cut_outline, mask_to_geometry
 from ..image_export import (
-    RENDER_NAME,
     cut_perimeter_rgba,
     layer_png_name,
     layer_rgba,
+    render_jobs,
     render_pcb,
     save_rgba,
+    view_from_back,
 )
 from ..history import EditHistory, capture_state, clone_project
 from ..image_io import canvas_size as shared_canvas_size
-from ..image_io import dominant_colors, load_rgba, pad_top_left
+from ..image_io import dominant_colors, load_rgba, place_on_canvas
 from ..masking import build_mask, invert_mask, negative_mask
 from ..paint import (
     ERASE,
@@ -77,6 +82,7 @@ from ..model import (
     reset_flatten,
 )
 from ..project_io import EXTENSION, ProjectFileError
+from ..translate import shift_runs, snap_offset
 from .base_panel import BaseImagePanel
 from .canvas import ImageCanvas
 from .export_dialog import ExportDialog
@@ -131,6 +137,9 @@ class MainWindow(QMainWindow):
         self.canvas.line_committed.connect(self.paint_line)
         self.canvas.rectangle_committed.connect(self.paint_rectangle)
         self.canvas.fill_at.connect(self.paint_fill)
+        self.canvas.translate_preview.connect(self._on_translate_preview)
+        self.canvas.translate_finished.connect(self._on_translate_finished)
+        self.canvas.translate_cancelled.connect(self._on_translate_cancelled)
         self.setCentralWidget(self.canvas)
 
         self.paint_toolbar = PaintToolbar(self)
@@ -248,7 +257,10 @@ class MainWindow(QMainWindow):
         self.checker_slider.setRange(0, 100)
         self.checker_slider.setValue(self.project.checker_opacity)
         self.checker_slider.setFixedWidth(110)
-        self.checker_slider.setToolTip("Transparency checkerboard opacity")
+        self.checker_slider.setToolTip(
+            "Dark checker behind transparent pixels, one square per image pixel. "
+            "Raise it to make stray pixels easier to see."
+        )
         self.checker_slider.valueChanged.connect(self._on_checker_opacity)
 
         file_menu = self.menuBar().addMenu("&File")
@@ -322,6 +334,7 @@ class MainWindow(QMainWindow):
         self.base_panel.smooth_slider.valueChanged.connect(self._on_flatten_smooth)
         self.base_panel.compare_check.toggled.connect(self._on_compare_original)
         self.base_panel.color_edited.connect(self._on_flatten_color)
+        self.base_panel.side_changed.connect(self._on_image_side)
 
     def _sync_base_controls(self):
         image = self.active_image()
@@ -347,6 +360,7 @@ class MainWindow(QMainWindow):
             smooth=image.flatten_smooth,
             histogram=hist,
             compare=image.id in self._comparing and image.flatten_enabled,
+            side=image.side,
         )
         self._set_checked(self.base_visible_action, image.visible)
         self._set_checked(self.remove_bg_action, image.background_removed)
@@ -503,6 +517,7 @@ class MainWindow(QMainWindow):
             None if working is None else id(working),
             self._canvas_shape(),
             layer.layer_type.value,
+            layer.side.value,
             bool(layer.has_color),
             tuple(int(channel) for channel in layer.color),
             int(layer.tolerance),
@@ -515,6 +530,12 @@ class MainWindow(QMainWindow):
             tuple(int(source_id) for source_id in layer.negative_of),
             tuple(source_working),
             tuple(tuple(int(value) for value in run) for run in layer.manual),
+            (0, 0) if parent is None else (int(parent.offset_x), int(parent.offset_y)),
+            tuple(
+                (int(owner.offset_x), int(owner.offset_y))
+                for source_id in layer.negative_of
+                if (owner := self.project.image_of(source_id)) is not None
+            ),
         )
 
     def _restore(self, state) -> None:
@@ -594,6 +615,8 @@ class MainWindow(QMainWindow):
                         continue
                     if new_pixels.get(image.id) != previous_pixels.get(image.id):
                         self.canvas.set_base_pixels(image.id, self._pixels_for_canvas(image))
+                    self.canvas.set_base_origin(image.id, image.offset_x, image.offset_y)
+                    self.canvas.set_base_mirrored(image.id, image.side == Side.BACK)
                     self.canvas.set_base_visible(self._base_shown(image), image.id)
                 for layer in self.project.layers:
                     if layer.id in dirty:
@@ -623,6 +646,8 @@ class MainWindow(QMainWindow):
                     self.layer_pane.select_base(self.project.images[0].id)
             self._sync_modified()
             self._update_undo_actions()
+            self._sync_base_mirrors()
+            self._sync_canvas_mirror()
         finally:
             self._restoring = False
 
@@ -727,12 +752,14 @@ class MainWindow(QMainWindow):
         return Path(current.path)
 
     def _canvas_shape(self) -> tuple[int, int]:
-        arrays = [
-            self._working[image.id]
-            for image in self.project.images
-            if image.id in self._working
-        ]
-        return shared_canvas_size(arrays)
+        arrays = []
+        origins = []
+        for image in self.project.images:
+            if image.id not in self._working:
+                continue
+            arrays.append(self._working[image.id])
+            origins.append((int(image.offset_x), int(image.offset_y)))
+        return shared_canvas_size(arrays, origins)
 
     def load_image(self, path: str | Path) -> None:
         """Replace the active image (or open the first one). Layers stay put."""
@@ -823,15 +850,20 @@ class MainWindow(QMainWindow):
                 self._mark_modified()
 
     def _refresh_canvas(self, fit: bool, *, mark_dirty: bool = True, sync_base: bool = True) -> None:
-        """Redraw every base image on the shared top-left canvas."""
+        """Redraw every base image at its offset on the shared canvas."""
         pairs = [
             (image.id, self._pixels_for_canvas(image))
             for image in self.project.images
             if image.id in self._working
         ]
-        self.canvas.set_bases(pairs, fit=fit)
+        origins = {
+            image.id: (int(image.offset_x), int(image.offset_y))
+            for image in self.project.images
+        }
+        self.canvas.set_bases(pairs, fit=fit, origins=origins)
         for image in self.project.images:
             self.canvas.set_base_visible(self._base_shown(image), image.id)
+            self.canvas.set_base_mirrored(image.id, image.side == Side.BACK)
         self._sync_locked_board_height()
         if sync_base:
             self._sync_base_controls()
@@ -1393,12 +1425,14 @@ class MainWindow(QMainWindow):
         if parent is not None and parent.id in self._working:
             self.inspector.set_dominant_colors(self._colors_for(parent.id))
         self._note_selection()
+        self._sync_canvas_mirror()
 
     def _on_base_selected(self, image_id=None):
         self.inspector_stack.setCurrentWidget(self.base_panel)
         self._sync_base_controls()
         self._sync_paint_controls()
         self._note_selection()
+        self._sync_canvas_mirror()
 
     def _on_layer_renamed(self, layer_id: int, name: str):
         with self._edit():
@@ -1415,10 +1449,41 @@ class MainWindow(QMainWindow):
                 self.layer_pane.note_layer_changed(layer)
                 self._mark_dirty(layer.id)
                 self._mark_modified()
+        self._sync_canvas_mirror()
+
+    def _on_image_side(self, side: Side) -> None:
+        image = self.active_image()
+        if image is None or image.side == side:
+            return
+        with self._edit():
+            image.side = side
+            self._mark_modified()
+        self.canvas.set_base_mirrored(image.id, side == Side.BACK)
+        self._sync_canvas_mirror()
+
+    def _sync_base_mirrors(self) -> None:
+        for image in self.project.images:
+            self.canvas.set_base_mirrored(image.id, image.side == Side.BACK)
+
+    def _sync_canvas_mirror(self) -> None:
+        """Flip pointer input when the selected layer or base image is on the back."""
+        layer = self.selected_layer()
+        if layer is not None:
+            self.canvas.set_mirrored(not layer.is_cut and layer.side == Side.BACK)
+            return
+        image = self.active_image()
+        self.canvas.set_mirrored(image is not None and image.side == Side.BACK)
 
     def _on_pixel_picked(self, x: int, y: int):
+        current = self.active_image()
         image = self.image
-        if image is None or not (0 <= y < image.shape[0] and 0 <= x < image.shape[1]):
+        if image is None or current is None:
+            return
+        x -= int(current.offset_x)
+        y -= int(current.offset_y)
+        if current.side == Side.BACK:
+            x = int(image.shape[1]) - 1 - x
+        if not (0 <= y < image.shape[0] and 0 <= x < image.shape[1]):
             return
         r, g, b = (int(v) for v in image[y, x, :3])
         self.inspector.apply_color((r, g, b))
@@ -1426,16 +1491,38 @@ class MainWindow(QMainWindow):
 
     # ---- paint tools ------------------------------------------------------------------
 
+    def _editing_base(self) -> bool:
+        """True when the current row is a base image that has pixels to edit."""
+        return self.selected_layer() is None and self.image is not None
+
     def _sync_paint_controls(self) -> None:
-        """The color swatch paints the base image. Layers are on/off masks."""
-        editing_base = self.selected_layer() is None and self.image is not None
+        """The color swatch and the move tool apply to the selected base image."""
+        editing_base = self._editing_base()
         self.paint_toolbar.set_color_enabled(editing_base)
+        self.paint_toolbar.set_move_available(editing_base)
+        self._sync_translate_target()
+
+    def _sync_translate_target(self) -> None:
+        image = self.active_image() if self.paint_toolbar.tool == Tool.MOVE else None
+        if image is None or image.id not in self._working:
+            self.canvas.set_translate_target(None)
+        else:
+            self.canvas.set_translate_target(image.id)
 
     def _on_paint_tool(self, tool: Tool) -> None:
+        if tool == Tool.MOVE and not self._editing_base():
+            if self.paint_toolbar.tool != Tool.PAN:
+                self.paint_toolbar.set_tool(Tool.PAN)
+            return
         self.canvas.set_tool(tool)
+        self._sync_translate_target()
         self.statusBar().showMessage(
             {
                 Tool.PAN: "Drag to pan. Scroll to zoom. Middle-drag pans while a paint tool is active.",
+                Tool.MOVE: (
+                    "Move: drag to slide this base image. "
+                    "It snaps to the centers and sides of the other images."
+                ),
                 Tool.BRUSH: "Paintbrush: drag to add pixels.",
                 Tool.LINE: "Straight line: drag from one point to another. Hold Ctrl to snap to 45-degree steps.",
                 Tool.RECTANGLE: (
@@ -1448,6 +1535,8 @@ class MainWindow(QMainWindow):
         )
 
     def set_paint_tool(self, tool: Tool) -> None:
+        if tool == Tool.MOVE and not self._editing_base():
+            tool = Tool.PAN
         self.paint_toolbar.set_tool(tool)
 
     def set_brush_size(self, size: int) -> None:
@@ -1595,7 +1684,9 @@ class MainWindow(QMainWindow):
             stamp(stroke["edits"], x, y, stroke["size"], stroke["value"])
             stamp(stroke["mask"], x, y, stroke["size"], shown)
             layer = stroke["layer"]
-            self.canvas.set_layer_overlay(layer.id, stroke["mask"], layer.layer_type.value)
+            self.canvas.set_layer_overlay(
+                layer.id, stroke["mask"], layer.layer_type.value, layer.side == Side.BACK
+            )
             return
         self._stamp_image_disk(x, y)
         self.canvas.set_base_pixels(stroke["image"].id, stroke["pixels"])
@@ -1613,14 +1704,35 @@ class MainWindow(QMainWindow):
                 stroke["mask"], start[0], start[1], end[0], end[1], stroke["size"], shown
             )
             layer = stroke["layer"]
-            self.canvas.set_layer_overlay(layer.id, stroke["mask"], layer.layer_type.value)
+            self.canvas.set_layer_overlay(
+                layer.id, stroke["mask"], layer.layer_type.value, layer.side == Side.BACK
+            )
             return
         for x, y in line_points(start[0], start[1], end[0], end[1]):
             self._stamp_image_disk(x, y)
         self.canvas.set_base_pixels(stroke["image"].id, stroke["pixels"])
 
+    def _image_pixel(self, image, x: int, y: int) -> tuple[int, int]:
+        """Canvas pixel from a paint tool, as a pixel of `image`.
+
+        The canvas already mirrors a back image across the shared canvas.
+        Undo that, then account for where this image sits, so the stamp lands
+        on the working image under the cursor.
+        """
+        working = self._working.get(image.id)
+        if working is None:
+            return int(x), int(y)
+        _height, width = working.shape[:2]
+        ox, oy = int(image.offset_x), int(image.offset_y)
+        if self.canvas.mirrored:
+            _canvas_h, canvas_w = self._canvas_shape()
+            scene_x = canvas_w - 1 - int(x)
+            return ox + width - 1 - scene_x, int(y) - oy
+        return int(x) - ox, int(y) - oy
+
     def _stamp_image_disk(self, x: int, y: int) -> None:
         stroke = self._stroke
+        x, y = self._image_pixel(stroke["image"], x, y)
         pixels = stroke["pixels"]
         height, width = pixels.shape[:2]
         origin_x, origin_y = stroke["origin"]
@@ -1637,8 +1749,12 @@ class MainWindow(QMainWindow):
             stroke_rectangle(stroke["edits"], x0, y0, x1, y1, stroke["size"], PAINT)
             stroke_rectangle(stroke["mask"], x0, y0, x1, y1, stroke["size"], 255)
             layer = stroke["layer"]
-            self.canvas.set_layer_overlay(layer.id, stroke["mask"], layer.layer_type.value)
+            self.canvas.set_layer_overlay(
+                layer.id, stroke["mask"], layer.layer_type.value, layer.side == Side.BACK
+            )
             return
+        x0, y0 = self._image_pixel(stroke["image"], x0, y0)
+        x1, y1 = self._image_pixel(stroke["image"], x1, y1)
         before = np.array(stroke["pixels"], copy=True)
         stroke_rectangle(stroke["pixels"], x0, y0, x1, y1, stroke["size"], stroke["color"])
         changed = np.any(stroke["pixels"] != before, axis=-1)
@@ -1671,6 +1787,7 @@ class MainWindow(QMainWindow):
     def _fill_image(self, image, x: int, y: int) -> None:
         with self._edit():
             working = self._working.get(image.id)
+            x, y = self._image_pixel(image, x, y)
             if working is None or not (0 <= y < working.shape[0] and 0 <= x < working.shape[1]):
                 return
             color = self.paint_toolbar.color
@@ -1701,7 +1818,77 @@ class MainWindow(QMainWindow):
             if dependent is not None:
                 self.recompute_layer(dependent)
 
+    def _other_image_rects(self, image):
+        rects = []
+        for other in self.project.images:
+            if other.id == image.id or other.id not in self._working:
+                continue
+            height, width = self._working[other.id].shape[:2]
+            rects.append((int(other.offset_x), int(other.offset_y), int(width), int(height)))
+        return rects
+
+    def _snapped_origin(self, image, x: int, y: int) -> tuple[int, int]:
+        working = self._working.get(image.id)
+        if working is None:
+            return max(0, int(x)), max(0, int(y))
+        height, width = working.shape[:2]
+        return snap_offset(int(x), int(y), int(width), int(height), self._other_image_rects(image))
+
+    def _on_translate_preview(self, x: int, y: int) -> None:
+        image = self.active_image()
+        if image is None or self.paint_toolbar.tool != Tool.MOVE:
+            return
+        self.canvas.set_base_origin(image.id, *self._snapped_origin(image, x, y))
+
+    def _on_translate_finished(self, x: int, y: int) -> None:
+        image = self.active_image()
+        if image is None or self.paint_toolbar.tool != Tool.MOVE:
+            return
+        self.translate_base(image, *self._snapped_origin(image, x, y))
+
+    def _on_translate_cancelled(self) -> None:
+        image = self.active_image()
+        if image is None:
+            return
+        self.canvas.set_base_origin(image.id, image.offset_x, image.offset_y)
+
+    def translate_base(self, image, x: int, y: int) -> None:
+        """Move one base image to canvas pixel `(x, y)` and rebuild its layers.
+
+        Hand-painted mask pixels on that image's layers move with it. Layers
+        that derive from those layers are rebuilt once the move is committed,
+        along with every other layer, so a shared canvas that changed size
+        stays consistent.
+        """
+        if image is None or image.id not in self._working:
+            return
+        x, y = max(0, int(x)), max(0, int(y))
+        if x == int(image.offset_x) and y == int(image.offset_y):
+            self.canvas.set_base_origin(image.id, x, y)
+            return
+        dx, dy = x - int(image.offset_x), y - int(image.offset_y)
+        with self._edit():
+            image.offset_x = x
+            image.offset_y = y
+            for layer in image.layers:
+                if layer.manual:
+                    layer.manual = shift_runs(layer.manual, dx, dy)
+            self._mark_modified()
+            # Inside the edit so a locked board's new height shares this undo step.
+            self._refresh_canvas(fit=False)
+            self.flush_recompute()
+        self._sync_translate_target()
+        self.statusBar().showMessage(f"Moved {image.name} to ({x}, {y}).")
+
     def keyPressEvent(self, event):
+        if (
+            event.key() == Qt.Key_Escape
+            and self.canvas.tool == Tool.MOVE
+            and self.canvas.is_translating()
+        ):
+            self.canvas.cancel_translate()
+            event.accept()
+            return
         if self.canvas.tool == Tool.RECTANGLE and event.key() == Qt.Key_Escape:
             self.canvas.cancel_rectangle()
             event.accept()
@@ -1737,14 +1924,15 @@ class MainWindow(QMainWindow):
         """Recompute immediately (used by export and tests)."""
         self._recompute_timer.stop()
         self._recompute_dirty()
+        self._sync_locked_board_height()
 
-    def _alpha_domain(self, images: list[np.ndarray]) -> np.ndarray:
-        """RGBA whose alpha is the union of `images`, on the shared canvas."""
+    def _alpha_domain(self, placed: list[tuple[np.ndarray, int, int]]) -> np.ndarray:
+        """RGBA whose alpha is the union of images placed at canvas offsets."""
         height, width = self._canvas_shape()
         rgba = np.zeros((height, width, 4), dtype=np.uint8)
-        for image in images:
-            h, w = image.shape[:2]
-            rgba[:h, :w, 3] = np.maximum(rgba[:h, :w, 3], image[..., 3])
+        for image, ox, oy in placed:
+            alpha = place_on_canvas(image[..., 3], height, width, ox, oy)
+            rgba[..., 3] = np.maximum(rgba[..., 3], alpha)
         return rgba
 
     def recompute_layer(self, layer: Layer) -> None:
@@ -1762,8 +1950,12 @@ class MainWindow(QMainWindow):
             for source_id in source_ids:
                 owner = self.project.image_of(source_id)
                 if owner is not None and owner.id in self._working:
-                    source_images.append(self._working[owner.id])
-            domain = self._alpha_domain(source_images or [working])
+                    source_images.append(
+                        (self._working[owner.id], int(owner.offset_x), int(owner.offset_y))
+                    )
+            domain = self._alpha_domain(
+                source_images or [(working, int(parent.offset_x), int(parent.offset_y))]
+            )
             mask = negative_mask(
                 domain, [self.masks[s] for s in source_ids], min_island=layer.min_island
             )
@@ -1780,7 +1972,9 @@ class MainWindow(QMainWindow):
             )
             if layer.inverted:
                 native = invert_mask(working, native, min_island=layer.min_island)
-            mask = pad_top_left(native, height, width)
+            mask = place_on_canvas(
+                native, height, width, int(parent.offset_x), int(parent.offset_y)
+            )
         elif layer.manual:
             mask = np.zeros((height, width), dtype=np.uint8)
         else:
@@ -1812,7 +2006,9 @@ class MainWindow(QMainWindow):
             if layer.id in self.canvas.outline_items:
                 self.outlines.pop(layer.id, None)
                 self.canvas.set_layer_outline(layer.id, [])
-            self.canvas.set_layer_overlay(layer.id, mask, layer.layer_type.value)
+            self.canvas.set_layer_overlay(
+                layer.id, mask, layer.layer_type.value, layer.side == Side.BACK
+            )
         self.canvas.set_layer_visible(layer.id, layer.visible)
 
     # ---- project files ------------------------------------------------------------------
@@ -1999,11 +2195,7 @@ class MainWindow(QMainWindow):
         if not self._working:
             QMessageBox.information(self, "Board settings", "Open an image first.")
             return
-        h, w = self._canvas_shape()
-        dialog = ExportDialog(
-            w, h, self._default_name(), self,
-            settings=self.project.board, export_mode=False,
-        )
+        dialog = self._board_dialog(export_mode=False)
         if dialog.exec() == ExportDialog.Accepted:
             self._store_board_settings(dialog.board_settings())
 
@@ -2013,12 +2205,42 @@ class MainWindow(QMainWindow):
             return self.project_path.stem
         return self.image_path.stem if self.image_path else "board"
 
+    def _board_dialog(self, export_mode: bool) -> ExportDialog:
+        """Board-size dialog locked to the rectangle export actually maps.
+
+        That rectangle is the cut outline when the outline is the manufactured
+        board, and the shared canvas otherwise. Locking to the canvas while
+        export scales the smaller outline stretches the Gerber.
+        """
+        height_px, width_px = self._board_frame_pixels()
+        return ExportDialog(
+            width_px, height_px, self._default_name(), self,
+            settings=self.project.board, export_mode=export_mode,
+        )
+
+    def _board_frame_pixels(self) -> tuple[float, float]:
+        """Pixel height and width of the rectangle a locked aspect follows."""
+        height, width = self._canvas_shape()
+        if width <= 0 or height <= 0 or not self._outline_is_the_board_frame():
+            return float(height), float(width)
+        try:
+            outline = self._cut_union()
+        except ExportError:
+            return float(height), float(width)
+        if outline is None or outline.is_empty:
+            return float(height), float(width)
+        minx, miny, maxx, maxy = outline.bounds
+        span_w, span_h = float(maxx - minx), float(maxy - miny)
+        if span_w <= 0 or span_h <= 0:
+            return float(height), float(width)
+        return span_h, span_w
+
     def _sync_locked_board_height(self) -> None:
-        """Keep a locked board height matched to the shared canvas aspect."""
+        """Keep a locked board height matched to the exported frame's aspect."""
         board = self.project.board
         if not self._working or not board.lock_aspect or board.width_mm is None:
             return
-        height_px, width_px = self._canvas_shape()
+        height_px, width_px = self._board_frame_pixels()
         if width_px <= 0:
             return
         height_mm = round(board.width_mm * height_px / width_px, 2)
@@ -2037,9 +2259,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Export", "Open an image first.")
             return
         self.flush_recompute()
-        h, w = self._canvas_shape()
-        settings = self.project.board
-        dialog = ExportDialog(w, h, self._default_name(), self, settings=settings)
+        dialog = self._board_dialog(export_mode=True)
         dialog.setWindowTitle("Export Gerber ZIP" if zip_output else "Export Gerber files")
         if not dialog.dir_edit.text() and self.image_path is not None:
             dialog.dir_edit.setText(str(self.image_path.parent))
@@ -2071,14 +2291,21 @@ class MainWindow(QMainWindow):
         """Build geometries from current masks and write Gerber files.
 
         Masks already share one top-left canvas, so layers from every image
-        union by (type, side). Every visible cut outline is unioned into
-        Edge.Cuts.
+        union by (type, side). Visible cut outlines are combined into
+        Edge.Cuts: crossing pieces merge, an outline inside another is a
+        cutout, and outlines that do not touch stay separate.
+
+        A single image sitting at the origin maps the whole canvas onto the
+        requested millimeters. Once another image shares that canvas, or an
+        image has been translated, the canvas is larger than the board the
+        cut traces. The outline's bounding box is then the frame, so the
+        profile a viewer measures is `width_mm` by `height_mm`. A locked
+        aspect uses that same frame, so the two axes share one scale.
         """
         height, width = self._canvas_shape()
         if width <= 0 or height <= 0:
             raise ExportError("No image is loaded.")
         self.flush_recompute()
-        transform = BoardTransform(width, height, width_mm, height_mm)
 
         geometries = {}
         for layer in self.project.artwork_layers():
@@ -2092,10 +2319,28 @@ class MainWindow(QMainWindow):
                 geometries[layer.id] = geom
 
         outline = self._cut_union()
+        frame_w, frame_h = float(width), float(height)
+        if outline is not None and self._outline_is_the_board_frame():
+            outline, geometries, frame_w, frame_h = align_export_to_outline(
+                outline, geometries
+            )
+        transform = BoardTransform(frame_w, frame_h, width_mm, height_mm)
 
         return export_project(
             self.project, geometries, outline, out_dir, name, transform
         )
+
+    def _outline_is_the_board_frame(self) -> bool:
+        """True when the canvas can extend past the manufactured outline.
+
+        Another image, or a translated one, leaves margin around the cut.
+        Mapping the whole canvas onto the board size then shrinks the profile
+        a viewer reports. One image at the origin keeps the canvas mapping.
+        """
+        placed = [image for image in self.project.images if image.id in self._working]
+        if len(placed) > 1:
+            return True
+        return any(int(image.offset_x) or int(image.offset_y) for image in placed)
 
     def export_gerber_zip(
         self, out_dir: Path, name: str, width_mm: float, height_mm: float
@@ -2116,7 +2361,7 @@ class MainWindow(QMainWindow):
         return zip_path
 
     def _cut_union(self):
-        """Union of every visible cut outline, or None when there is no cut."""
+        """Every visible cut outline, with inner outlines kept as cutouts."""
         outlines = []
         for cut in self.project.cut_layers():
             if not cut.visible or not cut.has_artwork:
@@ -2129,7 +2374,7 @@ class MainWindow(QMainWindow):
             outlines.append(outline)
         if not outlines:
             return None
-        return unary_union(outlines)
+        return combine_cut_outlines(outlines)
 
     def _on_export_image(self) -> None:
         if not self._working:
@@ -2163,7 +2408,11 @@ class MainWindow(QMainWindow):
 
         The rendered image includes every layer that has a mask, including
         layers that were not selected for their own file, and clips to the
-        union of the cut outlines when the project has any.
+        combined cut outline when the project has any, so an inner outline
+        is a transparent cutout. A board with both a front and a back is
+        written as one picture per side. A back picture keeps artwork where
+        it was drawn and mirrors only the cut outline, the way the board edge
+        looks from behind.
         """
         if not self._working:
             raise ExportError("No image is loaded.")
@@ -2176,9 +2425,18 @@ class MainWindow(QMainWindow):
         if missing:
             raise ExportError("A selected layer is no longer in the project.")
 
-        used: set[str] = set()
+        jobs: list[tuple[str, list, bool]] = []
         if render:
-            used.add(f"{name}-{RENDER_NAME}".lower())
+            render_parts = [
+                (layer, self.masks[layer.id])
+                for layer in self.project.layers
+                if layer.id in self.masks
+            ]
+            if not render_parts:
+                raise ExportError("Nothing to render: no layer has a mask yet.")
+            jobs = render_jobs(name, render_parts)
+
+        used: set[str] = {stem.lower() for stem, _parts, _mirrored in jobs}
 
         selected: list[tuple[Layer, np.ndarray]] = []
         for layer in self.project.layers:
@@ -2190,17 +2448,6 @@ class MainWindow(QMainWindow):
                     f"{layer.name} has no mask yet. Pick its color or paint on it first."
                 )
             selected.append((layer, mask))
-
-        if render:
-            render_parts = [
-                (layer, self.masks[layer.id])
-                for layer in self.project.layers
-                if layer.id in self.masks
-            ]
-            if not render_parts:
-                raise ExportError("Nothing to render: no layer has a mask yet.")
-        else:
-            render_parts = []
 
         out_dir.mkdir(parents=True, exist_ok=True)
         written: list[Path] = []
@@ -2218,11 +2465,15 @@ class MainWindow(QMainWindow):
             save_rgba(path, rgba)
             written.append(path)
 
-        if render:
-            parts = render_parts
+        if jobs:
             polygon = self._cut_union()
             height, width = self._canvas_shape()
-            path = out_dir / f"{name}-{RENDER_NAME}.png"
-            save_rgba(path, render_pcb(height, width, parts, cut_polygon=polygon))
-            written.append(path)
+            for stem, parts, from_back in jobs:
+                path = out_dir / f"{stem}.png"
+                render_parts, clip = parts, polygon
+                if from_back:
+                    render_parts, clip = view_from_back(parts, polygon, width)
+                image = render_pcb(height, width, render_parts, cut_polygon=clip)
+                save_rgba(path, image)
+                written.append(path)
         return written

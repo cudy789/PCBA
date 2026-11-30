@@ -141,6 +141,10 @@ def project_to_dict(project: Project, project_dir: Path | None = None) -> dict[s
             },
             "layers": [_layer_to_dict(layer, index_of) for layer in project.layers],
         }
+        if image is not None:
+            stored["side"] = image.side.value
+        if image is not None and (image.offset_x or image.offset_y):
+            stored["offset"] = [int(image.offset_x), int(image.offset_y)]
         if image is not None and image.paint:
             stored["paint"] = [list(pixel) for pixel in image.paint]
         return stored
@@ -155,7 +159,10 @@ def project_to_dict(project: Project, project_dir: Path | None = None) -> dict[s
         }
         stored["flatten"] = _flatten_dict(image)
         stored["visible"] = image.visible
+        stored["side"] = image.side.value
         stored["layers"] = [_layer_to_dict(layer, index_of) for layer in image.layers]
+        if image.offset_x or image.offset_y:
+            stored["offset"] = [int(image.offset_x), int(image.offset_y)]
         if image.paint:
             stored["paint"] = [list(pixel) for pixel in image.paint]
         images.append(stored)
@@ -239,6 +246,23 @@ def _parse_manual(data: dict, where: str) -> list[tuple[int, int, int, int]]:
             )
         runs.append((x, y, width, value))
     return runs
+
+
+def _parse_offset(source: dict, where: str) -> tuple[int, int]:
+    """Canvas offset of a base image. Missing means the image sits at the origin."""
+    if "offset" not in source or source.get("offset") is None:
+        return 0, 0
+    raw = source["offset"]
+    if (
+        not isinstance(raw, list)
+        or len(raw) != 2
+        or any(isinstance(part, bool) or not isinstance(part, int) for part in raw)
+    ):
+        raise ProjectFileError(f"{where}: 'offset' must be [x, y].")
+    x, y = raw
+    if x < 0 or y < 0:
+        raise ProjectFileError(f"{where}: 'offset' cannot be negative.")
+    return int(x), int(y)
 
 
 def _parse_paint(source: dict, where: str) -> list[tuple[int, int, int, int, int, int]]:
@@ -484,9 +508,11 @@ def _project_from_v1(data: dict, project_dir: Path | None) -> Project:
                 background, "tolerance", DEFAULT_BG_TOLERANCE, 0, 255, "background"
             ),
             visible=_get_bool(view, "base_visible", True, "view"),
+            side=_get_enum(Side, data, "side", Side.FRONT, "image"),
         )
         _apply_flatten(image, data, "flatten")
         image.paint = _parse_paint(data, "paint")
+        image.offset_x, image.offset_y = _parse_offset(data, "offset")
         project.images.append(image)
         _attach_layers(project, [(image, parsed)])
     return project
@@ -526,6 +552,7 @@ def _project_from_v2(data: dict, project_dir: Path | None) -> Project:
                 background, "tolerance", DEFAULT_BG_TOLERANCE, 0, 255, "background"
             ),
             visible=_get_bool(raw, "visible", True, "images"),
+            side=_get_enum(Side, raw, "side", Side.FRONT, f"images[{image_index}]"),
         )
         _apply_flatten(image, raw, f"images[{image_index}].flatten")
         path = _resolve_image_path(raw, project_dir)
@@ -543,8 +570,10 @@ def _project_from_v2(data: dict, project_dir: Path | None) -> Project:
                 background, "tolerance", DEFAULT_BG_TOLERANCE, 0, 255, "background"
             ),
             visible=_get_bool(raw, "visible", True, "images"),
+            side=_get_enum(Side, raw, "side", Side.FRONT, f"images[{image_index}]"),
         )
         _apply_flatten(image, raw, f"images[{index}].flatten")
+        image.offset_x, image.offset_y = _parse_offset(raw, f"images[{image_index}]")
         image.paint = _parse_paint(raw, f"images[{image_index}]")
         project.images.append(image)
         groups.append((image, parsed[offset : offset + count]))

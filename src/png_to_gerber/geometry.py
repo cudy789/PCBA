@@ -438,3 +438,77 @@ def cut_outline(
         base = max(enclosed, key=lambda h: h.area)
 
     return _smooth(base, mask.shape, smoothness)
+
+
+def combine_cut_outlines(outlines):
+    """One board profile from every cut outline.
+
+    Outlines that cross or share an edge are merged. An outline that sits
+    entirely inside another is a cutout, so it is punched out instead of
+    disappearing into the union. Separate outlines that do not touch stay
+    separate contours.
+    """
+    polys: list[Polygon] = []
+    for outline in outlines:
+        if outline is None or outline.is_empty:
+            continue
+        for poly in iter_polygons(outline):
+            shell = Polygon(poly.exterior)
+            if not shell.is_valid:
+                shell = shell.buffer(0)
+            for piece in iter_polygons(shell):
+                if piece.area > 0:
+                    polys.append(Polygon(piece.exterior))
+    if not polys:
+        return None
+
+    changed = True
+    while changed and len(polys) > 1:
+        changed = False
+        for i in range(len(polys)):
+            for j in range(i + 1, len(polys)):
+                a, b = polys[i], polys[j]
+                if a.covers(b) and b.covers(a):
+                    del polys[j]
+                    changed = True
+                    break
+                if a.covers(b) or b.covers(a) or not a.intersects(b):
+                    continue
+                merged = shapely.union_all([a, b])
+                rest = [p for k, p in enumerate(polys) if k != i and k != j]
+                polys = [Polygon(p.exterior) for p in iter_polygons(merged) if p.area > 0]
+                polys.extend(rest)
+                changed = True
+                break
+            if changed:
+                break
+
+    guard = len(polys) + 1
+    while len(polys) > 1 and guard > 0:
+        guard -= 1
+        polys.sort(key=lambda p: p.area)
+        hole_index = None
+        container_index = None
+        for i, hole in enumerate(polys):
+            containers = [
+                j
+                for j, other in enumerate(polys)
+                if j != i and other.covers(hole) and not hole.covers(other)
+            ]
+            if not containers:
+                continue
+            container_index = min(containers, key=lambda j: polys[j].area)
+            hole_index = i
+            break
+        if hole_index is None or container_index is None:
+            break
+        updated = polys[container_index].difference(polys[hole_index])
+        for index in sorted((hole_index, container_index), reverse=True):
+            del polys[index]
+        polys.extend(p for p in iter_polygons(updated) if p.area > 0)
+
+    if not polys:
+        return None
+    if len(polys) == 1:
+        return polys[0]
+    return MultiPolygon(polys)

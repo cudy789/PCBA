@@ -2,8 +2,13 @@
 
 Per-layer files use the same hues as the on-screen preview, drawn solid.
 A cut layer is only its perimeter. The rendered PCB is a separate picture:
-green solder mask, copper showing through the mask openings, white
-silkscreen on top, and transparent pixels outside the cut outline.
+green solder mask, copper from every copper layer (bright where a mask
+opening exposes it, a lighter green where the mask covers it), bare laminate
+where an opening has no copper, white silkscreen on top, and transparent
+pixels outside the cut outline, including a cutout where an inner board
+outline punches a hole. A board with both a front and a back is
+written as one picture per side. A back picture keeps the artwork where it
+was drawn and mirrors only the cut, so it reads as the board looks from behind.
 """
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ import numpy as np
 import shapely
 from PIL import Image
 
-from .model import Layer, LayerType
+from .model import Layer, LayerType, Side
 
 # Same hues as the canvas preview, written opaque so the file is easy to see.
 LAYER_TINTS = {
@@ -26,8 +31,15 @@ LAYER_TINTS = {
 
 SOLDERMASK_RGB = (20, 92, 52)
 COPPER_RGB = (218, 140, 30)
+# Copper under solder mask, with no opening over it. Lighter than the mask
+# around it, the way a trace reads through green mask on a real board.
+COVERED_COPPER_RGB = (72, 164, 96)
 SILK_RGB = (245, 245, 245)
+# Fiberglass showing through a mask opening that has no copper.
+BARE_RGB = (196, 176, 120)
 RENDER_NAME = "PCB"
+RENDER_FRONT_NAME = "PCB-Front"
+RENDER_BACK_NAME = "PCB-Back"
 
 
 def layer_rgba(mask: np.ndarray, layer_type: LayerType) -> np.ndarray:
@@ -81,10 +93,14 @@ def render_pcb(
 ) -> np.ndarray:
     """Compose `parts` into one RGBA picture of the board.
 
-    Copper is covered by solder mask except where a mask layer opens it.
-    With no mask layer in `parts`, the copper is shown in full. A cut outline
-    clips the board; without one, and without a cut mask, the whole image is
-    the board.
+    Layers of one type are unioned first, so a second copper, mask, or
+    silkscreen layer adds to the first instead of replacing it. Copper
+    inside a mask opening is exposed gold. Copper with no opening over it
+    is a lighter green, as solder mask looks over a trace. An opening with
+    no copper shows the bare board. Silkscreen is painted last. A cut
+    outline clips the board, and a cutout inside that outline stays
+    transparent. Without a cut outline, and without a cut mask, the whole
+    image is the board.
     """
     board = np.ones((height, width), dtype=bool)
     if cut_polygon is not None and not cut_polygon.is_empty:
@@ -100,14 +116,12 @@ def render_pcb(
     copper = np.zeros((height, width), dtype=bool)
     openings = np.zeros((height, width), dtype=bool)
     silk = np.zeros((height, width), dtype=bool)
-    has_mask = False
     for layer, mask in parts:
         on = mask > 0
         if layer.layer_type == LayerType.COPPER:
             copper |= on
         elif layer.layer_type == LayerType.MASK:
             openings |= on
-            has_mask = True
         elif layer.layer_type == LayerType.SILKSCREEN:
             silk |= on
 
@@ -117,17 +131,74 @@ def render_pcb(
     image[board, 2] = SOLDERMASK_RGB[2]
     image[board, 3] = 255
 
-    visible_copper = (copper & openings) if has_mask else copper
-    visible_copper &= board
-    image[visible_copper, 0] = COPPER_RGB[0]
-    image[visible_copper, 1] = COPPER_RGB[1]
-    image[visible_copper, 2] = COPPER_RGB[2]
+    bare = board & openings & ~copper
+    image[bare, 0] = BARE_RGB[0]
+    image[bare, 1] = BARE_RGB[1]
+    image[bare, 2] = BARE_RGB[2]
+
+    exposed = board & copper & openings
+    covered = board & copper & ~openings
+    image[covered, 0] = COVERED_COPPER_RGB[0]
+    image[covered, 1] = COVERED_COPPER_RGB[1]
+    image[covered, 2] = COVERED_COPPER_RGB[2]
+    image[exposed, 0] = COPPER_RGB[0]
+    image[exposed, 1] = COPPER_RGB[1]
+    image[exposed, 2] = COPPER_RGB[2]
 
     silk &= board
     image[silk, 0] = SILK_RGB[0]
     image[silk, 1] = SILK_RGB[1]
     image[silk, 2] = SILK_RGB[2]
     return image
+
+
+def mirror_horizontal(image: np.ndarray) -> np.ndarray:
+    """Flip left to right."""
+    return np.ascontiguousarray(image[:, ::-1])
+
+
+def mirror_outline_horizontal(outline, width: float):
+    """Flip a cut outline across the canvas so it reads from behind the board."""
+    if outline is None or outline.is_empty:
+        return outline
+    return shapely.affinity.scale(
+        outline, xfact=-1, yfact=1, origin=(float(width) / 2.0, 0)
+    )
+
+
+def view_from_back(parts, cut_polygon, width: int):
+    """Artwork as drawn, with the cut flipped left to right.
+
+    Copper, mask, and silkscreen stay on the pixels they were painted on, so
+    the picture matches the back artwork. The board edge is what you see after
+    turning the board over, so only that outline is mirrored.
+    """
+    shown = [
+        (layer, mirror_horizontal(mask) if layer.is_cut else mask)
+        for layer, mask in parts
+    ]
+    return shown, mirror_outline_horizontal(cut_polygon, width)
+
+
+def render_jobs(
+    name: str, parts: list[tuple[Layer, np.ndarray]]
+) -> list[tuple[str, list, bool]]:
+    """Filename stem, layers, and whether that picture is the view from behind.
+
+    A project with both a front and a back layer gets one picture per side.
+    The back picture keeps artwork in place and mirrors the cut. Cut layers
+    clip every picture. Anything else stays one `{name}-PCB` file, viewed from
+    behind when the only side present is the back.
+    """
+    cuts = [part for part in parts if part[0].is_cut]
+    front = [part for part in parts if not part[0].is_cut and part[0].side == Side.FRONT]
+    back = [part for part in parts if not part[0].is_cut and part[0].side == Side.BACK]
+    if front and back:
+        return [
+            (f"{name}-{RENDER_FRONT_NAME}", front + cuts, False),
+            (f"{name}-{RENDER_BACK_NAME}", back + cuts, True),
+        ]
+    return [(f"{name}-{RENDER_NAME}", list(parts), bool(back))]
 
 
 def safe_filename(name: str) -> str:

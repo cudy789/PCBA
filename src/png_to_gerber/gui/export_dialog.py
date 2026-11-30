@@ -31,8 +31,8 @@ class ExportDialog(QDialog):
 
     def __init__(
         self,
-        image_w: int,
-        image_h: int,
+        image_w: float,
+        image_h: float,
         default_name: str,
         parent=None,
         settings: BoardSettings | None = None,

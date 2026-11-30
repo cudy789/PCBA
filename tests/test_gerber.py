@@ -9,10 +9,12 @@ from png_to_gerber.gerber import (
     EDGE_CUTS_FILE,
     ExportError,
     GERBER_FILES,
+    align_export_to_outline,
     export_project,
     write_artwork_gerber,
     write_outline_gerber,
 )
+from png_to_gerber.geometry import combine_cut_outlines
 from png_to_gerber.model import Layer, LayerType, Project, Side
 
 
@@ -32,6 +34,31 @@ def test_transform_scales_and_flips_y():
     assert t.to_mm(100, 0) == (50.0, 25.0)  # top-right pixel -> max mm
     x, y = t.to_mm(50, 25)
     assert (x, y) == (25.0, 12.5)
+
+
+def test_inset_outline_is_framed_onto_the_full_board_size():
+    """An outline that does not cover its canvas still spans the board size.
+
+    The box is 80 by 40 px, inset at (10, 8) on a larger canvas. Framing moves
+    it to the origin and the board millimeters apply to that box, not the canvas.
+    """
+    outline = square(10, 8, 90, 48)
+    copper = square(18, 14, 28, 24)
+    framed, geometries, width, height = align_export_to_outline(outline, {1: copper})
+    assert (width, height) == (80.0, 40.0)
+    assert framed.bounds == pytest.approx((0, 0, 80, 40))
+    assert geometries[1].bounds == pytest.approx((8, 6, 18, 16))
+
+    transform = BoardTransform(width, height, 50.0, 67.89)
+    xs, ys = [], []
+    for x, y in framed.exterior.coords:
+        mx, my = transform.to_mm(x, y)
+        xs.append(mx)
+        ys.append(my)
+    assert min(xs) == pytest.approx(0.0)
+    assert max(xs) == pytest.approx(50.0)
+    assert min(ys) == pytest.approx(0.0)
+    assert max(ys) == pytest.approx(67.89)
 
 
 def test_transform_rejects_bad_dimensions():
@@ -78,6 +105,14 @@ def test_outline_gerber_structure(tmp_path):
     d01s = [l for l in lines if l.endswith("D01*")]
     assert start.replace("D02*", "") == d01s[-1].replace("D01*", "")
     assert text.rstrip().endswith("M02*")
+
+
+def test_outline_gerber_strokes_an_inner_cutout(tmp_path):
+    board = combine_cut_outlines([square(0, 0, 100, 50), square(20, 10, 40, 30)])
+    path = tmp_path / "edge.gm1"
+    write_outline_gerber(path, board, make_transform())
+    starts = [line for line in path.read_text().splitlines() if line.endswith("D02*")]
+    assert len(starts) == 2
 
 
 def test_outline_requires_closed_polygon(tmp_path):

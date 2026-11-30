@@ -29,6 +29,7 @@ BRUSH_SIZE_DEFAULT = 1
 
 class Tool(Enum):
     PAN = "pan"
+    MOVE = "move"
     BRUSH = "brush"
     LINE = "line"
     RECTANGLE = "rectangle"

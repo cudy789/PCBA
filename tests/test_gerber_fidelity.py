@@ -297,6 +297,51 @@ def test_merged_layers_reproduce_union_of_masks(tmp_path):
     assert mismatch(a | b | c, painted) == 0
 
 
+def test_same_type_layers_union_and_do_not_swallow_other_types(tmp_path):
+    """Copper and mask files are each the union of that type, not their overlap."""
+    front_a = block(blank(), 10, 40, 10, 40)
+    front_b = block(blank(), 50, 80, 55, 90)
+    opening_a = block(blank(), 12, 22, 12, 22)  # inside front_a
+    opening_b = block(blank(), 70, 90, 10, 30)  # covers no copper
+    project, geoms = _project_with(
+        (LayerType.COPPER, Side.FRONT, front_a),
+        (LayerType.COPPER, Side.FRONT, front_b),
+        (LayerType.MASK, Side.FRONT, opening_a),
+        (LayerType.MASK, Side.FRONT, opening_b),
+    )
+    files = export_project(project, geoms, None, tmp_path, "b", BoardTransform(100, 100, 25, 25))
+    by_suffix = {path.suffix: path for path in files}
+    transform = (100, 100, 25, 25)
+    mask = rasterize(read_regions(by_suffix[".gts"], *transform), 100, 100)
+    copper = rasterize(read_regions(by_suffix[".gtl"], *transform), 100, 100)
+    assert mismatch((front_a > 0) | (front_b > 0), copper) == 0
+    assert mismatch((opening_a > 0) | (opening_b > 0), mask) == 0
+    assert not copper[80, 15]  # the bare opening is not copper
+    assert mask[16, 16] and not mask[30, 30]  # opening inside copper does not fill the copper
+
+
+def test_back_layers_are_mirrored(tmp_path):
+    """A shape on the left of the image lands on the right of every back file."""
+    mask = block(blank(), 10, 30, 5, 25)
+    project, geoms = _project_with(
+        (LayerType.COPPER, Side.FRONT, mask),
+        (LayerType.COPPER, Side.BACK, mask),
+        (LayerType.MASK, Side.BACK, mask),
+        (LayerType.SILKSCREEN, Side.BACK, mask),
+    )
+    files = export_project(
+        project, geoms, None, tmp_path, "b", BoardTransform(100, 100, 40, 40)
+    )
+    by_name = {path.name: path for path in files}
+    mirrored = np.fliplr(mask)
+    front = rasterize(read_regions(by_name["b-F_Cu.gtl"], 100, 100, 40, 40), 100, 100)
+    assert mismatch(mask, front) == 0
+    for name in ("b-B_Cu.gbl", "b-B_Mask.gbs", "b-B_Silkscreen.gbo"):
+        painted = rasterize(read_regions(by_name[name], 100, 100, 40, 40), 100, 100)
+        assert mismatch(mirrored, painted) == 0
+        assert mismatch(mask, painted) != 0
+
+
 # ---- through the real GUI pipeline ------------------------------------------------------------------
 
 
@@ -379,7 +424,7 @@ def test_gui_negative_layer_exports_exactly(art_window, tmp_path):
     win.flush_recompute()
     written = win.export_gerbers(tmp_path, "art", 80.0, 64.0)
     gbs = next(p for p in written if p.suffix == ".gbs")
-    assert mismatch(win.masks[neg.id], _replay(gbs, win, 80.0, 64.0)) == 0
+    assert mismatch(np.fliplr(win.masks[neg.id]), _replay(gbs, win, 80.0, 64.0)) == 0
 
 
 def test_gui_outline_vertices_match_computed_outline(art_window, tmp_path):

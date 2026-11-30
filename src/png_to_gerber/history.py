@@ -82,6 +82,9 @@ def _image_signature(image: BaseImage):
         tuple(_color_signature(color) for color in image.flatten_colors),
         int(image.flatten_smooth),
         bool(image.visible),
+        image.side,
+        int(image.offset_x),
+        int(image.offset_y),
         tuple(tuple(entry) for entry in image.paint),
         tuple(_layer_signature(layer) for layer in image.layers),
     )

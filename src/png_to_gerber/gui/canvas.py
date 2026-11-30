@@ -4,7 +4,16 @@ from __future__ import annotations
 
 import numpy as np
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QTransform,
+)
 from PySide6.QtWidgets import (
     QGraphicsEllipseItem,
     QGraphicsPathItem,
@@ -25,22 +34,34 @@ TINTS = {
 OVERLAY_ALPHA = 160
 CUT_PEN_WIDTH = 2.0
 
+# One square per image pixel. Both colors stay in the dark theme, and they
+# are far enough apart that a stray pixel breaks the alternation instead of
+# blending into a large gray block.
+_CHECK_DARK = QColor("#0e1016")
+_CHECK_LIGHT = QColor("#4e5670")
+_CHECK_FLAT = QColor("#2e3343")
+_CANVAS_MARGIN = QColor("#1c1c1f")
+
 
 def _checker_brush(opacity_percent: int = 100) -> QBrush:
-    """Checkerboard shown behind transparent pixels.
+    """Pixel checker shown behind transparent pixels.
 
-    0% is a flat neutral gray; 100% is full-contrast checks.
+    The tile is 2×2, so each square is one image pixel when the brush is
+    drawn in scene coordinates. 0% is a flat dark slate; 100% is the full
+    contrast between the two squares.
     """
-    pixmap = QPixmap(16, 16)
-    pixmap.fill(QColor("#909090"))  # flat tone, midway between the two checks
-    painter = QPainter(pixmap)
-    painter.setOpacity(max(0, min(100, opacity_percent)) / 100.0)
-    painter.fillRect(0, 0, 8, 8, QColor("#b4b4b4"))
-    painter.fillRect(8, 8, 8, 8, QColor("#b4b4b4"))
-    painter.fillRect(8, 0, 8, 8, QColor("#6c6c6c"))
-    painter.fillRect(0, 8, 8, 8, QColor("#6c6c6c"))
+    level = max(0, min(100, int(opacity_percent))) / 100.0
+    image = QImage(2, 2, QImage.Format_RGB32)
+    image.setDevicePixelRatio(1.0)
+    image.fill(_CHECK_FLAT)
+    painter = QPainter(image)
+    painter.setOpacity(level)
+    painter.fillRect(0, 0, 1, 1, _CHECK_LIGHT)
+    painter.fillRect(1, 1, 1, 1, _CHECK_LIGHT)
+    painter.fillRect(1, 0, 1, 1, _CHECK_DARK)
+    painter.fillRect(0, 1, 1, 1, _CHECK_DARK)
     painter.end()
-    return QBrush(pixmap)
+    return QBrush(QPixmap.fromImage(image))
 
 
 def rgba_to_qimage(rgba: np.ndarray) -> QImage:
@@ -75,6 +96,10 @@ class ImageCanvas(QGraphicsView):
     line_committed = Signal(int, int, int, int)
     rectangle_committed = Signal(int, int, int, int)
     fill_at = Signal(int, int)
+    # Candidate top-left, in canvas pixels, while a base image is being dragged.
+    translate_preview = Signal(int, int)
+    translate_finished = Signal(int, int)
+    translate_cancelled = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -83,11 +108,20 @@ class ImageCanvas(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setDragMode(QGraphicsView.ScrollHandDrag)
         self.checker_opacity = 50
-        self.setBackgroundBrush(_checker_brush(self.checker_opacity))  # shows transparency
+        self.checker_brush = _checker_brush(self.checker_opacity)
+        # Flat theme color for anything the scene background does not cover.
+        # The checker itself is drawn in scene space so it zooms with the art.
+        self.setBackgroundBrush(QBrush(_CANVAS_MARGIN))
         self.viewport().setMouseTracking(True)
 
         self.base_item: QGraphicsPixmapItem | None = None
         self.base_items: dict[int, QGraphicsPixmapItem] = {}
+        self._base_mirrored: dict[int, bool] = {}
+        self._base_origin: dict[int, tuple[int, int]] = {}
+        self._translate_target: int | None = None
+        self._moving = False
+        self._move_anchor = QPointF()
+        self._move_start = (0, 0)
         self.overlay_items: dict[int, QGraphicsPixmapItem] = {}
         self.outline_items: dict[int, QGraphicsPathItem] = {}
         self.eyedropper_active = False
@@ -106,6 +140,10 @@ class ImageCanvas(QGraphicsView):
         self._brush_diameter = 1
         self._cursor_xy: tuple[int, int] | None = None
         self._setting_pan_margin = False
+        # Back-layer editing. The overlay is drawn flipped, and pointer
+        # coordinates are flipped back into image space so a stroke lands
+        # where the cursor is.
+        self.mirrored = False
 
     # ---- content management -------------------------------------------------
 
@@ -113,19 +151,28 @@ class ImageCanvas(QGraphicsView):
         """Show one base image. `fit=False` keeps the current zoom/pan."""
         self.set_bases([(0, rgba)], fit=fit)
 
-    def set_bases(self, images: list[tuple[int, np.ndarray]], fit: bool = True) -> None:
-        """Show every base image, each aligned to the top-left of the canvas.
+    def set_bases(
+        self,
+        images: list[tuple[int, np.ndarray]],
+        fit: bool = True,
+        origins: dict[int, tuple[int, int]] | None = None,
+    ) -> None:
+        """Show every base image at its canvas offset.
 
-        Later images paint above earlier ones. The artwork covers the largest
-        width and height, and the view can scroll a full window past that.
+        Later images paint above earlier ones. `origins` maps an image id to
+        its top-left; missing ids sit at (0, 0). The artwork covers every
+        placed image, and the view can scroll a full window past that.
         `fit=False` keeps the current zoom when the canvas size does not
         change. `base_item` is the first image, for callers that still track
         a single pixmap.
         """
+        self._moving = False
         self._scene.clear()
         self.overlay_items.clear()
         self.outline_items.clear()
         self.base_items = {}
+        self._base_mirrored = {}
+        self._base_origin = {}
         self.base_item = None
         self._preview = None
         self._brush_cursor = None
@@ -134,13 +181,21 @@ class ImageCanvas(QGraphicsView):
         self._line_end = None
         self._rect_anchor = None
         self._rect_cursor = None
-        max_w = max((int(rgba.shape[1]) for _, rgba in images), default=0)
-        max_h = max((int(rgba.shape[0]) for _, rgba in images), default=0)
+        origins = {} if origins is None else origins
+        max_w = 0
+        max_h = 0
+        for image_id, rgba in images:
+            origin = origins.get(image_id, (0, 0))
+            ox, oy = int(origin[0]), int(origin[1])
+            max_w = max(max_w, ox + int(rgba.shape[1]))
+            max_h = max(max_h, oy + int(rgba.shape[0]))
         for z, (image_id, rgba) in enumerate(images):
+            origin = origins.get(image_id, (0, 0))
+            self._base_origin[image_id] = (int(origin[0]), int(origin[1]))
             item = self._scene.addPixmap(QPixmap.fromImage(rgba_to_qimage(rgba)))
-            item.setPos(0, 0)
             item.setZValue(z)
             self.base_items[image_id] = item
+            self._place_base(item, image_id)
             if self.base_item is None:
                 self.base_item = item
         same_size = self._image_size == (max_w, max_h) and max_w > 0
@@ -156,13 +211,74 @@ class ImageCanvas(QGraphicsView):
     def set_checker_opacity(self, percent: int) -> None:
         """Set how strongly the transparency checkerboard is drawn (0-100)."""
         self.checker_opacity = max(0, min(100, int(percent)))
-        self.setBackgroundBrush(_checker_brush(self.checker_opacity))
+        self.checker_brush = _checker_brush(self.checker_opacity)
+        self.viewport().update()
+
+    def drawBackground(self, painter: QPainter, rect: QRectF) -> None:
+        """Draw the checker in scene space, aligned to whole image pixels."""
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        painter.setBrushOrigin(QPointF(0, 0))
+        painter.fillRect(rect, self.checker_brush)
+        painter.restore()
 
     def set_base_pixels(self, image_id: int, rgba: np.ndarray) -> None:
         """Replace one base image's pixmap without rebuilding the scene."""
         item = self.base_items.get(image_id)
         if item is not None:
             item.setPixmap(QPixmap.fromImage(rgba_to_qimage(rgba)))
+            self._place_base(item, image_id)
+
+    def set_base_mirrored(self, image_id: int, mirrored: bool) -> None:
+        """Draw one base image flipped left to right when it is on the back."""
+        self._base_mirrored[image_id] = bool(mirrored)
+        item = self.base_items.get(image_id)
+        if item is not None:
+            self._place_base(item, image_id)
+
+    def set_base_origin(self, image_id: int, x: int, y: int) -> None:
+        """Move one base image's pixmap. The scene size is left alone."""
+        self._base_origin[image_id] = (max(0, int(x)), max(0, int(y)))
+        item = self.base_items.get(image_id)
+        if item is not None:
+            self._place_base(item, image_id)
+
+    def set_translate_target(self, image_id: int | None) -> None:
+        """The base image a move-tool drag slides. `None` cancels a drag."""
+        if image_id != self._translate_target:
+            self.cancel_translate()
+        self._translate_target = image_id
+
+    def cancel_translate(self) -> None:
+        """Drop a drag and ask the window to put the image back."""
+        if not self._moving:
+            return
+        self._moving = False
+        self.translate_cancelled.emit()
+
+    def is_translating(self) -> bool:
+        return self._moving
+
+    def _place_base(self, item: QGraphicsPixmapItem, image_id: int) -> None:
+        origin = self._base_origin.get(image_id, (0, 0))
+        self._apply_item_mirror(item, self._base_mirrored.get(image_id, False), origin)
+
+    def _apply_item_mirror(
+        self,
+        item: QGraphicsPixmapItem,
+        mirrored: bool,
+        origin: tuple[int, int] = (0, 0),
+    ) -> None:
+        """Flip a pixmap inside its own bounds, keeping its top-left at `origin`."""
+        ox, oy = int(origin[0]), int(origin[1])
+        if mirrored:
+            transform = QTransform()
+            transform.scale(-1, 1)
+            item.setTransform(transform)
+            item.setPos(ox + item.pixmap().width(), oy)
+        else:
+            item.setTransform(QTransform())
+            item.setPos(ox, oy)
 
     def set_base_visible(self, visible: bool, image_id: int | None = None) -> None:
         """Hide or show one base image. With no id, the first image is used."""
@@ -173,10 +289,21 @@ class ImageCanvas(QGraphicsView):
         if item is not None:
             item.setVisible(visible)
 
+    def set_mirrored(self, mirrored: bool) -> None:
+        """Flip pointer input when the selected layer or base image is on the back."""
+        self.mirrored = bool(mirrored)
+
     def set_layer_overlay(
-        self, layer_id: int, mask: np.ndarray, layer_type_value: str
+        self,
+        layer_id: int,
+        mask: np.ndarray,
+        layer_type_value: str,
+        mirrored: bool = False,
     ) -> None:
-        """Create or update the tinted overlay for one layer."""
+        """Create or update the tinted overlay for one layer.
+
+        A back layer is drawn flipped left to right, inside the same bounds.
+        """
         tint = TINTS.get(layer_type_value, (255, 0, 255))
         pixmap = mask_to_overlay_pixmap(mask, tint)
         item = self.overlay_items.get(layer_id)
@@ -186,6 +313,7 @@ class ImageCanvas(QGraphicsView):
             self.overlay_items[layer_id] = item
         else:
             item.setPixmap(pixmap)
+        self._apply_item_mirror(item, mirrored)
 
     def clear_layer_overlay(self, layer_id: int) -> None:
         """Remove a layer's filled tint, leaving any outline in place."""
@@ -252,6 +380,7 @@ class ImageCanvas(QGraphicsView):
     # ---- interaction ---------------------------------------------------------
 
     def set_tool(self, tool: Tool) -> None:
+        self.cancel_translate()
         self.tool = tool
         self._drawing = False
         self._line_start = None
@@ -332,6 +461,10 @@ class ImageCanvas(QGraphicsView):
         self._brush_cursor.setVisible(True)
 
     def _apply_cursor(self) -> None:
+        if self.tool == Tool.MOVE and not self.eyedropper_active:
+            self.setDragMode(QGraphicsView.NoDrag)
+            self.viewport().setCursor(Qt.SizeAllCursor)
+            return
         drawing = self.tool != Tool.PAN or self.eyedropper_active
         if drawing:
             self.setDragMode(QGraphicsView.NoDrag)
@@ -350,6 +483,14 @@ class ImageCanvas(QGraphicsView):
             return x, y
         return None
 
+    def _layer_xy(self, xy: tuple[int, int]) -> tuple[int, int]:
+        """Image pixel for a point on screen. Back layers flip x."""
+        if not self.mirrored or self._image_size is None:
+            return xy
+        width, _height = self._image_size
+        x, y = xy
+        return width - 1 - x, y
+
     def _preview_rectangle(self, x: int, y: int) -> None:
         if self._rect_anchor is None:
             return
@@ -367,6 +508,10 @@ class ImageCanvas(QGraphicsView):
                 self.pixel_picked.emit(*xy)
             event.accept()
             return
+        if event.button() == Qt.LeftButton and self.tool == Tool.MOVE and not self.eyedropper_active:
+            self._begin_translate(event)
+            event.accept()
+            return
         if event.button() == Qt.MiddleButton:
             self._panning = True
             self._pan_pos = event.position()
@@ -380,7 +525,7 @@ class ImageCanvas(QGraphicsView):
                 return
             x, y = xy
             if self.tool == Tool.FILL:
-                self.fill_at.emit(x, y)
+                self.fill_at.emit(*self._layer_xy(xy))
             elif self.tool == Tool.LINE:
                 self._line_start = (x, y)
                 self._line_end = (x, y)
@@ -391,15 +536,16 @@ class ImageCanvas(QGraphicsView):
                     self._rect_cursor = (x, y)
                     self._preview_rectangle(x, y)
                 else:
-                    x0, y0 = self._rect_anchor
-                    x, y = self._snap_rect(x, y, self._control_held(event))
+                    corner = self._snap_rect(x, y, self._control_held(event))
+                    x0, y0 = self._layer_xy(self._rect_anchor)
+                    x, y = self._layer_xy(corner)
                     self._rect_anchor = None
                     self._rect_cursor = None
                     self.clear_stroke_preview()
                     self.rectangle_committed.emit(x0, y0, x, y)
             else:
                 self._drawing = True
-                self.stroke_started.emit(x, y)
+                self.stroke_started.emit(*self._layer_xy(xy))
             event.accept()
             return
         super().mousePressEvent(event)
@@ -408,6 +554,10 @@ class ImageCanvas(QGraphicsView):
         xy = self._image_xy(event)
         self._cursor_xy = xy
         self._place_brush_cursor()
+        if self._moving:
+            self.translate_preview.emit(*self._translate_point(event))
+            event.accept()
+            return
         if self._panning:
             delta = event.position() - self._pan_pos
             self._pan_pos = event.position()
@@ -416,7 +566,7 @@ class ImageCanvas(QGraphicsView):
             event.accept()
             return
         if self._drawing and xy is not None:
-            self.stroke_moved.emit(*xy)
+            self.stroke_moved.emit(*self._layer_xy(xy))
             event.accept()
             return
         if self._line_start is not None and xy is not None:
@@ -433,6 +583,12 @@ class ImageCanvas(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self._moving and event.button() == Qt.LeftButton:
+            point = self._translate_point(event)
+            self._moving = False
+            self.translate_finished.emit(*point)
+            event.accept()
+            return
         if self._panning and event.button() == Qt.MiddleButton:
             self._panning = False
             self._apply_cursor()
@@ -440,8 +596,8 @@ class ImageCanvas(QGraphicsView):
             return
         if self._line_start is not None and event.button() == Qt.LeftButton:
             raw = self._image_xy(event) or self._line_end or self._line_start
-            end = self._snap_line(*raw, self._control_held(event))
-            start = self._line_start
+            end = self._layer_xy(self._snap_line(*raw, self._control_held(event)))
+            start = self._layer_xy(self._line_start)
             self._line_start = None
             self._line_end = None
             self.clear_stroke_preview()
@@ -452,7 +608,7 @@ class ImageCanvas(QGraphicsView):
             xy = self._image_xy(event)
             self._drawing = False
             if xy is not None:
-                self.stroke_moved.emit(*xy)
+                self.stroke_moved.emit(*self._layer_xy(xy))
             self.stroke_finished.emit()
             event.accept()
             return
@@ -464,7 +620,24 @@ class ImageCanvas(QGraphicsView):
             self._place_brush_cursor()
         return super().viewportEvent(event)
 
+    def _begin_translate(self, event) -> None:
+        if self._translate_target is None or self._translate_target not in self.base_items:
+            return
+        self._moving = True
+        self._move_anchor = self.mapToScene(event.position().toPoint())
+        self._move_start = self._base_origin.get(self._translate_target, (0, 0))
+
+    def _translate_point(self, event) -> tuple[int, int]:
+        pos = self.mapToScene(event.position().toPoint())
+        dx = int(round(pos.x() - self._move_anchor.x()))
+        dy = int(round(pos.y() - self._move_anchor.y()))
+        return self._move_start[0] + dx, self._move_start[1] + dy
+
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape and not event.isAutoRepeat() and self._moving:
+            self.cancel_translate()
+            event.accept()
+            return
         if event.key() == Qt.Key_Control and not event.isAutoRepeat():
             self.set_constrained(True)
             event.accept()

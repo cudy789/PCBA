@@ -1,11 +1,13 @@
 """Typed project/layer data model.
 
-A project holds any number of base images. Layers mask a single color of their
-own image, or (for "negative" layers) are derived from the inverse of other
-layers, which may belong to any image. Copper, solder-mask-opening, and
-silkscreen layers choose a PCB side (front/back). Each cut layer is one
-contiguous board perimeter; a project may hold any number of them, and export
-unions those perimeters into the board outline.
+A project holds any number of base images. A base image chooses a side:
+front shows it as opened, and back mirrors it left to right. Layers mask a
+single color of their own image, or (for "negative" layers) are derived from
+the inverse of other layers, which may belong to any image. Copper,
+solder-mask-opening, and silkscreen layers choose a PCB side (front/back).
+Each cut layer is one contiguous board perimeter; a project may hold any
+number of them. Export merges perimeters that cross, keeps separate ones
+apart, and punches a perimeter that sits inside another out as a cutout.
 """
 
 from __future__ import annotations
@@ -132,6 +134,10 @@ class BaseImage:
     flatten_colors: list = field(default_factory=default_flatten_colors)
     flatten_smooth: int = 0  # 0 off .. 5 strongest edge median
     visible: bool = True
+    side: Side = Side.FRONT  # back draws the image mirrored left to right
+    # Top-left of this image on the shared canvas, in pixels. Never negative.
+    offset_x: int = 0
+    offset_y: int = 0
     # Pixels painted by hand, in source-image coordinates: (x, y, r, g, b, a).
     # Applied on top of background removal and color flattening.
     paint: list[tuple[int, int, int, int, int, int]] = field(default_factory=list)

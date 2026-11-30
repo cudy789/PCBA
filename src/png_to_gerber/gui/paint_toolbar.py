@@ -1,4 +1,4 @@
-"""Left-hand tools: pan, brush, line, rectangle, eraser, fill, and one brush size."""
+"""Left-hand tools: pan, move, brush, line, rectangle, eraser, fill, and one brush size."""
 
 from __future__ import annotations
 
@@ -17,7 +17,16 @@ from PySide6.QtWidgets import (
 )
 
 from ..paint import BRUSH_SIZE_DEFAULT, BRUSH_SIZE_MAX, BRUSH_SIZE_MIN, Tool
-from .icons import brush_icon, color_swatch_icon, eraser_icon, fill_icon, hand_icon, line_icon, rectangle_icon
+from .icons import (
+    brush_icon,
+    color_swatch_icon,
+    eraser_icon,
+    fill_icon,
+    hand_icon,
+    line_icon,
+    move_icon,
+    rectangle_icon,
+)
 
 _BUTTON_STYLE = """
 QPushButton {
@@ -38,6 +47,12 @@ QPushButton:disabled {
 
 _TOOLS = (
     (Tool.PAN, "Pan", "Drag to move the view. Scroll to zoom.", hand_icon),
+    (
+        Tool.MOVE,
+        "Move",
+        "Drag to slide the selected base image. It snaps to the centers and sides of the other images.",
+        move_icon,
+    ),
     (Tool.BRUSH, "Paintbrush", "Drag to add pixels.", brush_icon),
     (Tool.LINE, "Straight line", "Drag from one point to another. Hold Ctrl to snap to 45-degree steps.", line_icon),
     (
@@ -131,6 +146,7 @@ class PaintToolbar(QWidget):
         self._refresh_swatch()
         self.set_color_enabled(False)
         self.set_tool(Tool.PAN)
+        self.set_move_available(False)
 
     @property
     def tool(self) -> Tool:
@@ -151,8 +167,8 @@ class PaintToolbar(QWidget):
         self._tool = tool
         for known, button in self._buttons.items():
             button.setChecked(known == tool)
-        # Fill ignores the diameter. Every other tool, including pan, can change it.
-        uses_size = tool != Tool.FILL
+        # Fill and move ignore the diameter. Every other tool, including pan, can change it.
+        uses_size = tool not in (Tool.FILL, Tool.MOVE)
         self.size_slider.setEnabled(uses_size)
         self.size_caption.setEnabled(uses_size)
         self.size_edit.setEnabled(uses_size)
@@ -172,6 +188,13 @@ class PaintToolbar(QWidget):
         self._color = channels[:4]
         self._refresh_swatch()
         self.color_changed.emit(self._color)
+
+    def set_move_available(self, available: bool) -> None:
+        """The move tool slides a base image, so it is hidden for a layer selection."""
+        button = self._buttons[Tool.MOVE]
+        button.setVisible(bool(available))
+        if not available and self._tool == Tool.MOVE:
+            self.set_tool(Tool.PAN)
 
     def set_color_enabled(self, enabled: bool) -> None:
         """The color applies only when painting the base image."""

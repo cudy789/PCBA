@@ -7,6 +7,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
+    QComboBox,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..flatten import even_cutoffs
+from ..model import Side
 from .cutoff_bar import CutoffBar
 
 
@@ -35,6 +37,7 @@ class BaseImagePanel(QWidget):
     """Image info, background removal, and color flattening."""
 
     color_edited = Signal(int, object)  # bucket index, (r, g, b) or None to restore the average
+    side_changed = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -50,6 +53,14 @@ class BaseImagePanel(QWidget):
         self.remove_button = QPushButton("Remove image")
         self.remove_button.setToolTip("Remove this base image and the layers nested under it.")
         self.remove_button.setEnabled(False)
+
+        self.side_combo = QComboBox()
+        self.side_combo.addItem("Front", Side.FRONT)
+        self.side_combo.addItem("Back", Side.BACK)
+        self.side_combo.setToolTip(
+            "Back draws this image mirrored left to right, the same way a back layer is drawn."
+        )
+        self.side_combo.currentIndexChanged.connect(self._on_side)
 
         self.remove_bg_check = QCheckBox("Remove background")
         self.remove_bg_check.setToolTip(
@@ -133,6 +144,7 @@ class BaseImagePanel(QWidget):
         form.addRow(self.add_button)
         form.addRow(self.open_button)
         form.addRow(self.remove_button)
+        form.addRow("Side", self.side_combo)
         form.addRow(self.remove_bg_check)
         form.addRow("Background tolerance", self.tolerance_spin)
         form.addRow(hint)
@@ -196,6 +208,7 @@ class BaseImagePanel(QWidget):
         smooth: int = 0,
         histogram=None,
         compare: bool = False,
+        side: Side = Side.FRONT,
     ) -> None:
         """Show state without re-triggering the controls' signals."""
         shown_cutoffs = list(cutoffs) if cutoffs is not None else even_cutoffs(flatten_count)
@@ -207,6 +220,7 @@ class BaseImagePanel(QWidget):
             (self.count_spin, self.count_spin.setValue, flatten_count),
             (self.smooth_slider, self.smooth_slider.setValue, smooth),
             (self.compare_check, self.compare_check.setChecked, compare),
+            (self.side_combo, self.side_combo.setCurrentIndex, 0 if side == Side.FRONT else 1),
         ):
             widget.blockSignals(True)
             setter(value)
@@ -215,6 +229,11 @@ class BaseImagePanel(QWidget):
         self._rebuild_swatches(shown_colors)
         self.cutoff_bar.set_state(shown_cutoffs, shown_colors, histogram)
         self._set_flatten_enabled(flatten_enabled)
+
+    def _on_side(self, _index: int) -> None:
+        side = self.side_combo.currentData()
+        if side is not None:
+            self.side_changed.emit(side)
 
     def _set_flatten_enabled(self, enabled: bool) -> None:
         for widget in self._flatten_controls:

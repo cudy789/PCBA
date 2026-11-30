@@ -3,9 +3,9 @@
 import numpy as np
 import pytest
 import shapely
-from shapely.geometry import Polygon
+from shapely.geometry import Polygon, box
 
-from png_to_gerber.geometry import CutError, cut_outline, iter_polygons, mask_to_geometry
+from png_to_gerber.geometry import CutError, combine_cut_outlines, cut_outline, iter_polygons, mask_to_geometry
 from png_to_gerber.masking import build_mask
 
 from conftest import BOARD_COLOR, COPPER_COLOR
@@ -113,3 +113,34 @@ def test_smoothness_slider_monotonic_simplification():
         cut_outline(mask, smoothness=s).exterior.length for s in (0, 30, 90)
     ]
     assert lengths[2] <= lengths[1] <= lengths[0]
+
+
+def test_an_outline_inside_another_is_punched_out_as_a_cutout():
+    board = box(0, 0, 100, 80)
+    hole = box(30, 20, 50, 40)
+    separate = box(120, 0, 150, 30)
+    combined = combine_cut_outlines([board, hole, separate])
+    pieces = list(iter_polygons(combined))
+    assert len(pieces) == 2
+    holed = max(pieces, key=lambda poly: poly.area)
+    assert len(holed.interiors) == 1
+    assert holed.contains(box(5, 5, 6, 6))
+    assert not holed.covers(box(35, 25, 36, 26))
+    assert not holed.intersects(separate)
+
+
+def test_outlines_that_cross_merge_into_one_perimeter():
+    combined = combine_cut_outlines([box(0, 0, 40, 40), box(30, 10, 70, 30)])
+    pieces = list(iter_polygons(combined))
+    assert len(pieces) == 1
+    assert len(pieces[0].interiors) == 0
+    assert pieces[0].covers(box(0, 10, 70, 30))
+
+
+def test_a_shape_inside_a_cutout_stays_as_an_island():
+    combined = combine_cut_outlines(
+        [box(0, 0, 100, 100), box(20, 20, 80, 80), box(40, 40, 60, 60)]
+    )
+    assert combined.covers(box(5, 5, 6, 6))
+    assert not combined.covers(box(25, 25, 26, 26))
+    assert combined.covers(box(45, 45, 46, 46))

@@ -101,6 +101,23 @@ def test_roundtrip_preserves_board_and_view_state(tmp_path):
     assert loaded.base_visible is False
 
 
+def test_base_image_side_roundtrips_and_defaults_to_front(tmp_path):
+    project = sample_project()
+    project.images[0].side = Side.BACK
+    path = save_project(tmp_path / "a.prj", project)
+    loaded = load_project(path)
+    assert loaded.images[0].side == Side.BACK
+    data = json.loads(path.read_text())
+    assert data["side"] == "back"
+
+    data.pop("side")
+    assert project_io.project_from_dict(data).images[0].side == Side.FRONT
+
+    data["side"] = "sideways"
+    with pytest.raises(ProjectFileError, match="side"):
+        project_io.project_from_dict(data)
+
+
 def test_roundtrip_preserves_flatten_settings(tmp_path):
     project = sample_project()
     image = project.images[0]

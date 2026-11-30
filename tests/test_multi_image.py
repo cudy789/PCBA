@@ -94,6 +94,7 @@ def test_version_two_project_roundtrips_every_image(tmp_path):
     first.flatten_cutoffs = [40, 90]
     first.flatten_colors = [(8, 8, 8), None, (1, 2, 3)]
     first.flatten_smooth = 2
+    first.side = Side.BACK
     second = project.add_image("right.png", str(tmp_path / "right.png"), visible=False)
     copper = project.add_layer(
         Layer(name="Copper 1", layer_type=LayerType.COPPER, has_color=True, color=(1, 2, 3)),
@@ -121,6 +122,10 @@ def test_version_two_project_roundtrips_every_image(tmp_path):
     assert loaded.images[1].flatten_enabled is False
     assert loaded.images[1].flatten_cutoffs == [64, 128, 192]
     assert loaded.images[1].visible is False
+    assert loaded.images[0].side == Side.BACK
+    assert loaded.images[1].side == Side.FRONT
+    assert data["images"][0]["side"] == "back"
+    assert data["images"][1]["side"] == "front"
     assert loaded.images[1].layers[0].negative_of == [loaded.images[0].layers[0].id]
     assert loaded.images[1].layers[0].side == Side.BACK
 

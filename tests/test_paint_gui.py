@@ -316,6 +316,64 @@ def _drag_line(view, start, end, modifiers=Qt.NoModifier):
     )
 
 
+def test_a_back_layer_is_mirrored_in_the_editor(window, qtbot):
+    layer = window.add_layer(LayerType.COPPER)
+    window.inspector.side_combo.setCurrentIndex(1)
+    window.flush_recompute()
+    assert layer.side == Side.BACK
+    assert window.canvas.mirrored
+
+    window.set_brush_size(1)
+    window.set_paint_tool(Tool.LINE)
+    window.show()
+    qtbot.waitExposed(window)
+    view = window.canvas
+    view.resetTransform()
+    view.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+    view.horizontalScrollBar().setValue(0)
+    view.verticalScrollBar().setValue(0)
+
+    def at(x, y):
+        return view.mapFromScene(QPointF(float(x), float(y)))
+
+    _drag_line(view, at(12, 16), at(18, 16))
+    width = window.image.shape[1]
+    mask = _mask(window, layer)
+    assert mask[16, width - 1 - 12] == 255
+    assert mask[16, width - 1 - 18] == 255
+    assert mask[16, 12] == 0
+    item = view.overlay_items[layer.id]
+    assert item.transform().m11() == -1
+    assert item.pos().x() == item.pixmap().width()
+
+
+def test_painting_a_back_base_image_lands_on_the_mirrored_pixel(window, qtbot):
+    window.layer_pane.select_base()
+    window.base_panel.side_combo.setCurrentIndex(1)
+    window.set_brush_size(1)
+    window.set_paint_color((1, 2, 3, 255))
+    window.set_paint_tool(Tool.LINE)
+    window.show()
+    qtbot.waitExposed(window)
+    view = window.canvas
+    view.resetTransform()
+    view.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+    view.horizontalScrollBar().setValue(0)
+    view.verticalScrollBar().setValue(0)
+
+    def at(x, y):
+        return view.mapFromScene(QPointF(float(x), float(y)))
+
+    before = window.image.copy()
+    _drag_line(view, at(12, 16), at(18, 16))
+    width = window.image.shape[1]
+    assert tuple(int(channel) for channel in window.image[16, width - 1 - 12, :3]) == (1, 2, 3)
+    assert tuple(int(channel) for channel in window.image[16, width - 1 - 18, :3]) == (1, 2, 3)
+    assert np.array_equal(window.image[16, 12], before[16, 12])
+    item = view.base_items[window.project.images[0].id]
+    assert item.transform().m11() == -1
+
+
 def test_ctrl_snaps_a_line_to_45_degrees_and_a_rectangle_to_a_square(window, qtbot):
     layer = window.add_layer(LayerType.COPPER)
     window.set_brush_size(1)

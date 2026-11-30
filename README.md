@@ -19,8 +19,13 @@ and a smooth board outline (Edge.Cuts).
    - **Solder mask opening** - areas where the mask is removed
    - **Silkscreen** - printed legend artwork
    - **Cut** - one closed board outline. A project may contain any number of
-     cut layers. Each one must be a single contiguous perimeter; export
-     unions them into the Edge.Cuts file.
+     cut layers. Each one must be a single contiguous perimeter. Export writes
+     every visible perimeter into the Edge.Cuts file and clips the rendered
+     board to the same shape. Perimeters that cross or share an edge are
+     merged. A perimeter that sits entirely inside another is a cutout, such
+     as a hole through the board: it is milled in Edge.Cuts and left
+     transparent in the rendered picture. A shape inside that hole stays as
+     an island. Separate outlines that do not touch stay separate contours.
 3. **Pick the layer's color** with any of:
    - the **eyedropper** (click a pixel on the canvas),
    - the **RGBA color dialog** (click the color swatch button),
@@ -44,8 +49,10 @@ and a smooth board outline (Edge.Cuts).
    layers generated from it are nested underneath (indented). With one image
    the row is titled **Base image**; with several, each row shows its file
    name. Click a base image to add another image, replace that image, remove
-   it (and its layers), remove the background, set background tolerance,
-   or flatten its colors.
+   it (and its layers), choose its side, remove the background, set background
+   tolerance, or flatten its colors. **Side** is Front or Back. Back draws
+   that image mirrored left to right, the same way a back layer is drawn, so
+   the artwork lines up with the back of the board.
    A base row cannot be moved or duplicated. Click a layer to edit its mask.
    New layers are added under the image that owns the current row. Each row
    has an **eye** on the left: click the eye to show or hide that layer (or
@@ -56,8 +63,9 @@ and a smooth board outline (Edge.Cuts).
    selected layer, including a negative's sources. The **Type** menu on a
    layer switches it between copper, solder mask opening, silkscreen, and
    cut. **Invert** paints the opaque pixels that layer does not cover.
-   **Checker opacity** on the toolbar fades the transparency checkerboard;
-   it starts at 50%.
+   **Checker opacity** on the toolbar fades a dark checker behind transparent
+   pixels. Each square is one image pixel, so a stray pixel breaks the
+   pattern instead of hiding in a gray block. It starts at 50%.
 6. **Generate a negative layer**: Ctrl/Shift-click several layers in the
    Layers pane (they may belong to different images), then *Generate negative*
    and choose copper, mask opening, or silkscreen. The new layer is nested
@@ -70,9 +78,10 @@ and a smooth board outline (Edge.Cuts).
    those same files into `<name>.zip`, named with the project name (the saved
    project file name, or the base name in the dialog). Choose the output
    folder, base name, and physical board size in millimeters (aspect ratio can
-   be locked to the shared canvas). Visible layers with the same type and
-   side are merged into one standard file, taking the union across every
-   base image:
+   be locked to the shared canvas). Visible copper, mask, and silkscreen
+   layers with the same type and side are merged into one standard file,
+   taking the union across every base image. Cut layers are combined into
+   the single Edge.Cuts file as described above:
 
    | Layer | File |
    |---|---|
@@ -84,14 +93,27 @@ and a smooth board outline (Edge.Cuts).
    | Back silkscreen | `<name>-B_Silkscreen.gbo` |
    | Board outline | `<name>-Edge_Cuts.gm1` |
 
+   Back layers are mirrored left to right in the editor, in their own PNG,
+   and in the Gerber file, so the artwork reads correctly when you look at
+   the back of the board. A feature on the left of the source image lands on
+   the right of a back file. The board outline is not mirrored.
+
    **Export image** opens a dialog listing every layer. Check the layers to
    save as their own PNG (solid preview color where the layer is on,
    transparent elsewhere). A cut layer is saved as its perimeter only.
-   **Export a fully rendered PCB image** writes one
-   extra picture of the finished board: green solder mask, copper showing
-   through the mask openings, white silkscreen on top, and a transparent
-   margin outside the cut outline. That picture includes every layer that
-   has a mask, including layers left unchecked and layers hidden in the view.
+   **Export a fully rendered PCB image** writes an
+   extra picture of the finished board: green solder mask, copper from
+   every copper layer (bright gold where a mask opening exposes it, a lighter
+   green where the mask covers it), bare board where a mask opening has no
+   copper, white silkscreen on top, and transparent pixels outside the cut
+   outline. An inner cut is transparent too, so a hole through the board
+   shows in the picture. A board with both a front and a back is written as two
+   pictures, `<name>-PCB-Front.png` and `<name>-PCB-Back.png`. A board with
+   only one side stays a single `<name>-PCB.png`. The back picture is
+   mirrored the same way as the back layers. Each picture includes every
+   layer on that side that has a mask, including layers left unchecked and
+   layers hidden in the view. The combined cut outline clips both pictures,
+   including any cutouts.
 
 ## Remove background
 
@@ -125,8 +147,8 @@ flattening so you can judge the cutoffs; layer masks keep using the flattened
 image. Untick *Flatten colors* to restore the source colors. Each image
 remembers its own settings.
 
-The top toolbar holds the **Checker opacity** slider (how strong the transparency
-grid is; it starts at 50%). New (Ctrl+N), open, save, and export live in the
+The top toolbar holds the **Checker opacity** slider (how strong the dark,
+pixel-sized transparency grid is; it starts at 50%). New (Ctrl+N), open, save, and export live in the
 File menu, along with **Undo** (Ctrl+Z) and **Redo** (Ctrl+Shift+Z). Those step through project
 changes: layers, paint, images, flatten, background removal, board settings,
 visibility, and checker opacity. One paint stroke, line, rectangle, fill, or
@@ -166,6 +188,8 @@ the layers see.
 - every layer, nested under its base image: name, type, side, color,
   tolerance, gap closing, min island, fill holes, cut smoothness/perimeter,
   visibility, invert, negative sources, and hand-painted mask pixels
+- each base image's side (front or back), visibility, background removal, and
+  color flattening
 - per image, any pixels painted onto the base image (coordinates are in the
   source image, so they survive background removal and flattening)
 - layer order, board width/height, aspect lock, output folder, and base name
@@ -193,9 +217,10 @@ project, or replacing the image asks whether to Save, Discard, or Cancel.
   hole), so each hole is a following region with clear polarity (`%LPC%`).
   An island inside a hole is drawn dark again after that clear, which is why
   enclosed areas survive in GerbView.
-- The outline is a closed stroked path (0.10 mm aperture) with the
-  `Profile,NP` file function; KiCad 10's Gerber viewer identifies every file
-  automatically.
+- The board outline is stroked closed paths (0.10 mm aperture) with the
+  `Profile,NP` file function. Each separate piece is its own contour, and a
+  hole is a second contour inside the board edge, which a manufacturer mills
+  as a cutout. KiCad 10's Gerber viewer identifies every file automatically.
 - Output is artwork and a board profile only - not routed, DRC-validated
   electronics. Always review the result in the KiCad Gerber Viewer before
   ordering boards.

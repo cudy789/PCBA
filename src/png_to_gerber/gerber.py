@@ -9,8 +9,9 @@ Conventions:
   are therefore separate regions drawn with clear polarity (%LPC%) after the
   outline they cut. An island inside a hole is a dark region drawn after that
   clear, so the clear does not erase it.
-- The board outline (Edge.Cuts) is a closed stroked path with a thin circular
-  aperture and the Profile,NP file function.
+- The board outline (Edge.Cuts) is stroked closed paths with a thin circular
+  aperture and the Profile,NP file function. Each separate piece is its own
+  contour, and each hole is stroked as a cutout.
 - X2 attributes (.FileFunction, .FilePolarity) let KiCad identify each layer
   automatically on import.
 """
@@ -20,6 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from shapely import affinity
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
@@ -50,10 +52,10 @@ class ExportError(ValueError):
 
 @dataclass(frozen=True)
 class BoardTransform:
-    """Maps image pixel coordinates to board millimeters (y flipped)."""
+    """Maps a pixel rectangle to board millimeters (y flipped)."""
 
-    image_w: int
-    image_h: int
+    image_w: float
+    image_h: float
     width_mm: float
     height_mm: float
 
@@ -71,6 +73,28 @@ class BoardTransform:
     def to_gerber(self, x_px: float, y_px: float) -> tuple[int, int]:
         x_mm, y_mm = self.to_mm(x_px, y_px)
         return int(round(x_mm * 1_000_000)), int(round(y_mm * 1_000_000))
+
+
+def align_export_to_outline(outline, geometries: dict):
+    """Shift geometry so the outline's bounding box is the export frame.
+
+    Returns `(outline, geometries, width_px, height_px)`. The box starts at
+    the origin. Mapping it onto the requested millimeters makes the profile a
+    viewer measures the size the user set, instead of that profile's fraction
+    of a larger canvas.
+    """
+    minx, miny, maxx, maxy = outline.bounds
+    width = float(maxx - minx)
+    height = float(maxy - miny)
+    if width <= 0 or height <= 0:
+        raise ExportError("The board outline has no area.")
+    dx, dy = -float(minx), -float(miny)
+    return (
+        affinity.translate(outline, dx, dy),
+        {key: affinity.translate(geom, dx, dy) for key, geom in geometries.items()},
+        width,
+        height,
+    )
 
 
 def _coord(xy: tuple[int, int]) -> str:
@@ -173,14 +197,17 @@ def write_artwork_gerber(
 def write_outline_gerber(path: Path, outline, transform: BoardTransform) -> None:
     """Write closed stroked perimeters as the Edge.Cuts profile.
 
-    `outline` may be one polygon or a union of several. Each piece is its own
-    closed stroke, so cut layers that do not touch stay separate contours.
+    `outline` may be one polygon, a polygon with holes, or several pieces.
+    Each exterior is a board edge and each hole is a cutout, so an inner
+    cut is milled out of the board instead of being filled in.
     """
     contours = []
     for poly in iter_polygons(outline):
-        pts = _closed_ring(transform, poly.exterior)
-        if len(pts) >= 3:
-            contours.append(pts)
+        rings = (poly.exterior, *poly.interiors)
+        for ring in rings:
+            pts = _closed_ring(transform, ring)
+            if len(pts) >= 3:
+                contours.append(pts)
     if not contours:
         raise ExportError("The board outline is not a closed polygon.")
     lines = _header(EDGE_CUTS_FILE[2], None)
@@ -208,8 +235,11 @@ def export_project(
 
     `layer_geometries` maps layer id -> shapely geometry (image px coords).
     Visible artwork layers with the same (type, side) are unioned into one
-    standard file. `cut_outline_polygon`, when provided, becomes Edge_Cuts;
-    a union of several cut outlines is stroked as one contour per piece.
+    standard file. Back layers are mirrored left to right, so a feature on
+    the left of the image lands on the right of the board when the back is
+    viewed from behind. The board outline is not mirrored.
+    `cut_outline_polygon`, when provided, becomes Edge_Cuts. Separate pieces
+    are each stroked. A hole in that polygon is stroked too, as a cutout.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -226,6 +256,12 @@ def export_project(
         merged = unary_union(geoms)
         if merged.is_empty:
             continue
+        if side == Side.BACK:
+            # x -> image_w - x. Same vertical axis as the front, flipped
+            # across the board so the back reads correctly from behind.
+            merged = affinity.scale(
+                merged, xfact=-1, yfact=1, origin=(transform.image_w / 2.0, 0)
+            )
         suffix, ext, file_function = GERBER_FILES[(layer_type, side)]
         path = out_dir / f"{base_name}-{suffix}.{ext}"
         # Mask files draw the *openings*, which X2 calls a negative image.

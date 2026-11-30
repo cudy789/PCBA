@@ -65,6 +65,24 @@ def hand_icon() -> QIcon:
     return _tool_icon(draw)
 
 
+def move_icon() -> QIcon:
+    """Four arrows for sliding a base image."""
+
+    def draw(painter: QPainter) -> None:
+        painter.drawLine(QPointF(12, 4), QPointF(12, 20))
+        painter.drawLine(QPointF(4, 12), QPointF(20, 12))
+        painter.drawLine(QPointF(12, 4), QPointF(9, 7))
+        painter.drawLine(QPointF(12, 4), QPointF(15, 7))
+        painter.drawLine(QPointF(12, 20), QPointF(9, 17))
+        painter.drawLine(QPointF(12, 20), QPointF(15, 17))
+        painter.drawLine(QPointF(4, 12), QPointF(7, 9))
+        painter.drawLine(QPointF(4, 12), QPointF(7, 15))
+        painter.drawLine(QPointF(20, 12), QPointF(17, 9))
+        painter.drawLine(QPointF(20, 12), QPointF(17, 15))
+
+    return _tool_icon(draw)
+
+
 def brush_icon() -> QIcon:
     """A diagonal stroke with a round tip."""
 
