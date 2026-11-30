@@ -87,6 +87,7 @@ from .base_panel import BaseImagePanel
 from .canvas import ImageCanvas
 from .export_dialog import ExportDialog
 from .image_export_dialog import ImageExportDialog
+from .icons import app_icon
 from .inspector import LayerInspector
 from .layer_pane import NEGATIVE_TYPES, LayerPane
 from .paint_toolbar import PaintToolbar
@@ -100,6 +101,11 @@ IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.bmp *.gif *.webp);;All files (*)"
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        icon = app_icon()
+        self.setWindowIcon(icon)
+        application = QApplication.instance()
+        if application is not None:
+            application.setWindowIcon(icon)
         apply_dark_theme(QApplication.instance())
         self.resize(1200, 800)
 

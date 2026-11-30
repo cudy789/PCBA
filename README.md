@@ -251,15 +251,35 @@ or, without installing the package:
 
 GUI tests run headless via Qt's offscreen platform; no display is needed.
 
-## Portable executable (later)
+## Release builds
 
-The app is structured for PyInstaller:
+Windows and Linux executables are built with PyInstaller. The workflow in
+`.github/workflows/release.yml` runs on GitHub-hosted runners: `windows-latest`
+for 64-bit Windows, and `ubuntu-22.04` for 64-bit (x86_64) Linux. That Linux
+image uses glibc 2.35, so the binary runs on current Ubuntu, Debian 12, and
+Fedora. GitHub retires the Ubuntu 22.04 image on April 17, 2027; a self-hosted
+x86_64 runner is the way to keep that same glibc after that date.
+
+- **Try a build** from the Actions tab with *Run workflow*. The archives stay
+  attached to that run for 14 days.
+- **Publish a release** by pushing a tag that matches the version in
+  `pyproject.toml`, for example `v0.1.0`. The workflow checks the tag, builds
+  both operating systems, and opens a GitHub Release with the archives.
+
+Each archive contains a `png-to-gerber` folder. Start `png-to-gerber.exe` on
+Windows or `./png-to-gerber` on Linux. Libraries sit next to the program, so
+startup stays quick. An image path can still be passed on the command line.
+
+Build the same way locally, after `pip install -e ".[build]"`:
 
 ```powershell
-.venv\Scripts\python.exe -m pip install pyinstaller
-.venv\Scripts\pyinstaller --noconfirm --windowed --name png_to_gerber `
-    --collect-submodules PySide6 main.py
+.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean packaging/png_to_gerber.spec
 ```
 
-The result lands in `dist/png_to_gerber/`. Use `--onefile` for a single
-self-contained `.exe` (slower startup, simpler distribution).
+The program is written to `dist/png-to-gerber/`.
+
+On Linux, Qt still loads a few system libraries for the window. On Ubuntu or Debian:
+
+```bash
+sudo apt install libegl1 libgl1 libfontconfig1 libglib2.0-0 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-xinerama0 libnss3 libxrandr2 libxi6 libsm6
+```

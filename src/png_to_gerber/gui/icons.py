@@ -1,12 +1,22 @@
-"""Small programmatically drawn icons (no image assets to bundle)."""
+"""Toolbar icons drawn in code, and the application icon loaded from assets."""
 
 from __future__ import annotations
+
+from pathlib import Path
 
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 
 _ICON = QColor("#ececf1")
 _ICON_SIZE = 24
+
+
+def app_icon() -> QIcon:
+    """Application icon drawn from the theme asset. Empty if the file is missing."""
+    path = Path(__file__).resolve().parent / "assets" / "icon.png"
+    if not path.is_file():
+        return QIcon()
+    return QIcon(str(path))
 
 
 def eye_icon(visible: bool, color: QColor, size: int = 18) -> QIcon:

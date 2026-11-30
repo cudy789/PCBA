@@ -12,10 +12,13 @@ __pycache__/
 .idea/
 .vscode/
 
-# Build artifacts
+# Build artifacts. The release spec under packaging/ is kept.
 build/
 dist/
 *.spec
+!packaging/png_to_gerber.spec
+png-to-gerber-*.zip
+png-to-gerber-*.tar.gz
 
 # Generated Gerber output
 *.gtl

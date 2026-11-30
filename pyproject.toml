@@ -30,6 +30,9 @@ png-to-gerber = "png_to_gerber.gui.app:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+png_to_gerber = ["gui/assets/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 qt_api = "pyside6"

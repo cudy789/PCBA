@@ -1,0 +1,131 @@
+# Builds a Windows exe and a Linux x86_64 binary, then publishes them when a
+# version tag is pushed. GitHub-hosted runners are already 64-bit.
+# ubuntu-22.04 keeps the Linux build on glibc 2.35 (current Ubuntu, Debian 12,
+# Fedora). GitHub retires that image on 2027-04-17; switch the label to a
+# self-hosted x86_64 runner to keep the same glibc after that.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: ./.github/actions/qt-deps
+      - name: Install package
+        run: python -m pip install -e ".[test]"
+      - name: Run tests
+        run: python -m pytest
+
+  build:
+    name: Build (${{ matrix.artifact }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: png-to-gerber-windows-x64
+          - os: ubuntu-22.04
+            artifact: png-to-gerber-linux-x64
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: ./.github/actions/qt-deps
+      - name: Check the tag matches the package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$tag" != "$version" ]; then
+            echo "::error::Tag v${tag} does not match pyproject version ${version}."
+            exit 1
+          fi
+      - name: Install package
+        run: python -m pip install -e ".[build]"
+      - name: Build executable
+        run: python -m PyInstaller --noconfirm --clean packaging/png_to_gerber.spec
+      - name: Smoke test
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PNG_TO_GERBER_SMOKE: "1"
+        run: python packaging/smoke_test.py dist/png-to-gerber
+      - name: Package
+        shell: bash
+        run: |
+          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            name="png-to-gerber-${version}-windows-x64"
+            python -c "import shutil; shutil.make_archive('${name}', 'zip', 'dist', 'png-to-gerber')"
+            echo "ASSET=${name}.zip" >> "$GITHUB_ENV"
+          else
+            name="png-to-gerber-${version}-linux-x64"
+            python -c "import shutil; shutil.make_archive('${name}', 'gztar', 'dist', 'png-to-gerber')"
+            echo "ASSET=${name}.tar.gz" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload PyInstaller report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pyinstaller-warn-${{ matrix.artifact }}
+          path: build/png_to_gerber/warn-png_to_gerber.txt
+          if-no-files-found: ignore
+
+  release:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: png-to-gerber-windows-x64
+          path: release-assets/windows
+      - uses: actions/download-artifact@v8
+        with:
+          name: png-to-gerber-linux-x64
+          path: release-assets/linux
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            release-assets/windows/* \
+            release-assets/linux/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --verify-tag

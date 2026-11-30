@@ -99,3 +99,10 @@ def test_dark_theme_is_applied(qtbot):
     # The checker slider is the only toolbar control besides its label.
     toolbar = win.findChildren(QToolBar)[0]
     assert all(action.text() == "" for action in toolbar.actions())
+
+
+def test_window_uses_the_app_icon(qtbot):
+    win = MainWindow()
+    qtbot.addWidget(win)
+    assert not win.windowIcon().isNull()
+    assert not QApplication.instance().windowIcon().isNull()
