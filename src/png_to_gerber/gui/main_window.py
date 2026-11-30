@@ -86,12 +86,15 @@ from ..translate import shift_runs, snap_offset
 from .base_panel import BaseImagePanel
 from .canvas import ImageCanvas
 from .export_dialog import ExportDialog
+from .help_window import HelpWindow
 from .image_export_dialog import ImageExportDialog
 from .icons import app_icon
 from .inspector import LayerInspector
 from .layer_pane import NEGATIVE_TYPES, LayerPane
 from .paint_toolbar import PaintToolbar
 from .theme import apply_dark_theme
+from .tutorial_dialog import TutorialDialog
+from .user_settings import show_tutorial_on_startup
 
 RECOMPUTE_DEBOUNCE_MS = 120
 APP_TITLE = "PNG to Gerber - PCB Art"
@@ -128,6 +131,8 @@ class MainWindow(QMainWindow):
         self._restoring = False
         self._history_locked = False
         self._gesture_names: dict[QWidget, str] = {}
+        self._tutorial: TutorialDialog | None = None
+        self._help: HelpWindow | None = None
 
         self._recompute_timer = QTimer(self)
         self._recompute_timer.setSingleShot(True)
@@ -264,8 +269,8 @@ class MainWindow(QMainWindow):
         self.checker_slider.setValue(self.project.checker_opacity)
         self.checker_slider.setFixedWidth(110)
         self.checker_slider.setToolTip(
-            "Dark checker behind transparent pixels, one square per image pixel. "
-            "Raise it to make stray pixels easier to see."
+            "Contrast of the checker behind transparent pixels. "
+            "Each square is one image pixel."
         )
         self.checker_slider.valueChanged.connect(self._on_checker_opacity)
 
@@ -292,6 +297,18 @@ class MainWindow(QMainWindow):
         file_menu.addMenu(self.export_menu)
         view_menu = self.menuBar().addMenu("&View")
         view_menu.addAction(self.base_visible_action)
+
+        self.tutorial_action = QAction("&Tutorial...", self)
+        self.tutorial_action.setStatusTip("Open the tutorial.")
+        self.tutorial_action.triggered.connect(self.show_tutorial)
+        self.help_action = QAction("&Help topics...", self)
+        self.help_action.setShortcut("F1")
+        self.help_action.setShortcutContext(Qt.ApplicationShortcut)
+        self.help_action.setStatusTip("Open the reference.")
+        self.help_action.triggered.connect(lambda _checked=False: self.show_help())
+        help_menu = self.menuBar().addMenu("&Help")
+        help_menu.addAction(self.tutorial_action)
+        help_menu.addAction(self.help_action)
 
         toolbar = self.addToolBar("Main")
         toolbar.setObjectName("main_toolbar")
@@ -718,10 +735,42 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.Discard
 
     def closeEvent(self, event):
-        if self._confirm_discard_changes("closing"):
-            event.accept()
-        else:
+        if not self._confirm_discard_changes("closing"):
             event.ignore()
+            return
+        self._close_guide_windows()
+        event.accept()
+
+    def show_tutorial(self) -> TutorialDialog:
+        """Open the getting-started guide, creating it the first time."""
+        if self._tutorial is None:
+            self._tutorial = TutorialDialog(self)
+            self._tutorial.topic_requested.connect(self.show_help)
+        self._tutorial.show()
+        self._tutorial.raise_()
+        self._tutorial.activateWindow()
+        return self._tutorial
+
+    def show_help(self, topic_id: str | None = None) -> HelpWindow:
+        """Open the searchable help, optionally on one article."""
+        if self._help is None:
+            self._help = HelpWindow(self)
+        self._help.show()
+        self._help.raise_()
+        self._help.activateWindow()
+        if isinstance(topic_id, str) and topic_id:
+            self._help.show_topic(topic_id)
+        return self._help
+
+    def offer_startup_tutorial(self) -> None:
+        """Pop the guide open unless the user chose Don't show on startup."""
+        if show_tutorial_on_startup():
+            self.show_tutorial()
+
+    def _close_guide_windows(self) -> None:
+        for guide in (self._tutorial, self._help):
+            if guide is not None:
+                guide.close()
 
     # ---- images -----------------------------------------------------------------
 

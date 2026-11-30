@@ -78,22 +78,20 @@ class ImageExportDialog(QDialog):
 
         self.render_check = QCheckBox("Export a fully rendered PCB image", self)
         self.render_check.setToolTip(
-            "Write a picture of the finished board: green solder mask, "
-            "copper bright gold where a mask opening exposes it and a lighter "
-            "green where the mask covers it, bare board where an opening has "
-            "no copper, and white silkscreen on top, clipped to the cut "
-            "outline. An inner cut is left transparent, so a hole shows in "
-            "the picture. A board with both a front and a back is written as two "
-            "pictures, one per side. The back picture keeps the artwork where "
-            "it was drawn and mirrors only the cut outline, so it looks like "
-            "the board from behind. Every layer that "
-            "has a mask is included, including layers left unchecked above."
+            "Write a composite of the finished board: dark green solder mask, "
+            "bright gold where an opening exposes copper, lighter green where "
+            "the mask covers copper, tan bare laminate where an opening has no "
+            "copper, and white silkscreen, clipped to the outline. An inner cut "
+            "is transparent. A board with both sides is written as two images. "
+            "The back image keeps artwork in place and mirrors the outline. "
+            "Every layer that has a mask is included, including layers left "
+            "unchecked above and layers hidden in the editor."
         )
 
         hint = QLabel(
-            "Each checked layer is saved as its own PNG. The rendered image "
-            "is a separate picture of the whole board. A board with both a "
-            "front and a back gets one picture per side.",
+            "Each checked layer is written as its own PNG. The rendered image "
+            "is a separate composite of the board. A board with both a front "
+            "and a back is written as one image per side.",
             self,
         )
         hint.setWordWrap(True)

@@ -103,8 +103,7 @@ class LayerPane(QWidget):
 
         self.negative_button = QPushButton("Generate negative", self)
         self.negative_button.setToolTip(
-            "Select one or more layers (Ctrl/Shift-click), then create a layer "
-            "covering everything they do not."
+            "From the selected layers, create a layer of the opaque pixels they do not cover."
         )
         neg_menu = QMenu(self.negative_button)
         for layer_type in NEGATIVE_TYPES:
@@ -325,7 +324,7 @@ class LayerPane(QWidget):
         item.setData(LABEL_ROLE, label)
         item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
         item.setToolTip(
-            "Source image. Click to open it, add another, remove the background, or flatten colors."
+            "Source image. Select it to replace the image, add another, remove the background, or flatten colors."
         )
         self._show_visibility(item, visible)
         return item

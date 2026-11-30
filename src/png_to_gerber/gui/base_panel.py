@@ -64,35 +64,34 @@ class BaseImagePanel(QWidget):
 
         self.remove_bg_check = QCheckBox("Remove background")
         self.remove_bg_check.setToolTip(
-            "Make the image's outer contiguous background color transparent "
-            "(untick to restore it)."
+            "Make the outer contiguous border color transparent. "
+            "Clear the checkbox to restore the original image."
         )
         self.tolerance_spin = QSpinBox()
         self.tolerance_spin.setRange(0, 100)
         self.tolerance_spin.setToolTip(
-            "How different from the border color a pixel may be and still "
-            "count as background."
+            "Maximum difference from the border color that still counts as background."
         )
         hint = QLabel(
-            "The background is the color along the image border, spreading "
-            "inward through touching pixels of nearly the same color. Areas "
-            "of that color enclosed by artwork are kept. The image is then "
-            "cropped to the remaining artwork, so the board size matches it."
+            "Background is the border color, grown inward through connected pixels "
+            "within this tolerance. Regions of that color enclosed by artwork are "
+            "kept. The image is cropped to the remaining artwork. A locked board "
+            "aspect follows the cropped size."
         )
         hint.setWordWrap(True)
 
         self.flatten_check = QCheckBox("Flatten colors")
         self.flatten_check.setToolTip(
-            "Reduce this image to a few brightness buckets. Untick to restore "
-            "the original colors. Runs after background removal."
+            "Reduce this image to brightness buckets. Clear the checkbox to restore "
+            "the source colors. Applied after background removal."
         )
         self.count_spin = QSpinBox()
         self.count_spin.setRange(2, 12)
         self.count_spin.setValue(4)
-        self.count_spin.setToolTip("How many colors to keep.")
+        self.count_spin.setToolTip("Number of brightness buckets, from 2 to 12.")
 
         self.cutoff_bar = CutoffBar()
-        self.cutoff_bar.setToolTip("Drag a notch to set a bucket boundary.")
+        self.cutoff_bar.setToolTip("Drag a boundary to set a brightness cutoff.")
 
         self._swatch_host = QWidget()
         self._swatch_row = QHBoxLayout(self._swatch_host)
@@ -100,9 +99,9 @@ class BaseImagePanel(QWidget):
         self._swatch_row.setSpacing(4)
 
         self.auto_button = QPushButton("Auto-place cutoffs")
-        self.auto_button.setToolTip("Put the notches between the strongest brightness peaks.")
+        self.auto_button.setToolTip("Place boundaries between the strongest brightness peaks.")
         self.reset_button = QPushButton("Reset to even spacing")
-        self.reset_button.setToolTip("Spread the notches evenly. Colors you picked are kept.")
+        self.reset_button.setToolTip("Space the boundaries evenly. Chosen bucket colors are kept.")
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
         actions.addWidget(self.auto_button)
@@ -113,8 +112,7 @@ class BaseImagePanel(QWidget):
         self.smooth_slider = QSlider(Qt.Orientation.Horizontal)
         self.smooth_slider.setRange(0, 5)
         self.smooth_slider.setToolTip(
-            "Smooth jagged edges and speckles after flattening. "
-            "Does not create new colors."
+            "Reduce edge noise after flattening, without adding colors."
         )
         self.smooth_value = QLabel("0")
         self.smooth_slider.valueChanged.connect(
@@ -128,13 +126,13 @@ class BaseImagePanel(QWidget):
 
         self.compare_check = QCheckBox("Compare original")
         self.compare_check.setToolTip(
-            "Show this image before color flattening, including when its eye is off. "
-            "Layer masks still use the flattened colors."
+            "Show the image from before flattening, including when its eye is off. "
+            "Layer masks continue to use the flattened image."
         )
         flatten_hint = QLabel(
-            "Notches are the brightness boundaries. Each swatch is the color "
-            "that bucket becomes — click to change it, right-click to use the "
-            "average of the pixels in that bucket."
+            "Boundaries divide the brightness range. Each swatch is the color "
+            "assigned to that bucket. Click a swatch to change it. Right-click "
+            "a swatch to restore the average of the pixels in the bucket."
         )
         flatten_hint.setWordWrap(True)
 

@@ -94,7 +94,9 @@ class LayerInspector(QWidget):
 
         self.island_spin = QSpinBox(self)
         self.island_spin.setRange(0, 10000)
-        self.island_spin.setToolTip("Remove specks smaller than this many pixels.")
+        self.island_spin.setToolTip(
+            "Discard connected regions smaller than this, in pixels."
+        )
         self.island_spin.valueChanged.connect(self._on_min_island)
 
         self.fill_holes_check = QCheckBox("Fill enclosed holes", self)
@@ -103,7 +105,7 @@ class LayerInspector(QWidget):
         self.invert_button = QPushButton("Invert", self)
         self.invert_button.setCheckable(True)
         self.invert_button.setToolTip(
-            "Paint the opaque pixels this layer does not cover."
+            "Keep the opaque pixels of this image that the layer does not cover."
         )
         self.invert_button.toggled.connect(self._on_invert)
 

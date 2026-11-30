@@ -17,7 +17,7 @@ def test_there_is_no_image_menu_and_file_owns_export(qtbot, fixture_image_path):
     qtbot.addWidget(win)
     win.load_image(fixture_image_path)
     titles = [action.text().replace("&", "") for action in win.menuBar().actions()]
-    assert titles == ["File", "View"]
+    assert titles == ["File", "View", "Help"]
 
     file_menu = win.menuBar().actions()[0].menu()
     file_texts = [action.text().replace("&", "") for action in file_menu.actions()]

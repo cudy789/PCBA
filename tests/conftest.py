@@ -11,6 +11,12 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 @pytest.fixture(autouse=True)
+def _isolated_user_settings(tmp_path, monkeypatch):
+    """Keep the startup-tutorial preference out of the real user profile."""
+    monkeypatch.setenv("PNG_TO_GERBER_SETTINGS", str(tmp_path / "user-settings.ini"))
+
+
+@pytest.fixture(autouse=True)
 def _auto_discard_unsaved_prompt(monkeypatch):
     """Never let the "unsaved changes" dialog block a test.
 

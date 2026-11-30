@@ -16,6 +16,7 @@ def _windows_app_id() -> None:
 
 
 def main() -> int:
+    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
     from png_to_gerber import __version__
@@ -38,6 +39,9 @@ def main() -> int:
         return 0
     if len(sys.argv) > 1:
         window.load_image(sys.argv[1])
+    # After the window is on screen, so the guide pops up over a painted program.
+    # The smoke check above returns first and never schedules this.
+    QTimer.singleShot(0, window.offer_startup_tutorial)
     return app.exec()
 
 
